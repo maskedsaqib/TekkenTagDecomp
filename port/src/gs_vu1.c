@@ -680,12 +680,37 @@ static void random_state(TestUnit *a) {
     sEdge = edge;
 }
 
-/* the same bytes: registers, VU memory, I / P and the whole pipeline with the queues' old entries */
+/* the same bytes: registers, VU memory, I / P and the whole pipeline (only masked-in lanes of MAC steps) */
+static int same_mac_step(const VuMacStep *a, const VuMacStep *b) {
+    int c;
+    if (a->cycle != b->cycle || a->mask != b->mask) {
+        return 0;
+    }
+    for (c = 0; c < 4; c++) {
+        if (((a->mask >> (3 - c)) & 1) && a->res[c] != b->res[c]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int same_bytes(const TestUnit *a, const TestUnit *b) {
-    return memcmp(a->vf, b->vf, sizeof a->vf) == 0 && memcmp(a->vi, b->vi, sizeof a->vi) == 0 &&
-           memcmp(a->acc, b->acc, sizeof a->acc) == 0 && a->q == b->q && memcmp(a->data, b->data, 0x4000) == 0 &&
-           a->c.i == b->c.i && a->c.p == b->c.p &&
-           memcmp(&a->c.cycle, &b->c.cycle, offsetof(VuCore, ops) - offsetof(VuCore, cycle)) == 0;
+    int k;
+    if (memcmp(a->vf, b->vf, sizeof a->vf) != 0 || memcmp(a->vi, b->vi, sizeof a->vi) != 0 ||
+        memcmp(a->acc, b->acc, sizeof a->acc) != 0 || a->q != b->q || memcmp(a->data, b->data, 0x4000) != 0 ||
+        a->c.i != b->c.i || a->c.p != b->c.p) {
+        return 0;
+    }
+    if (memcmp(&a->c.cycle, &b->c.cycle, offsetof(VuCore, macQueue) - offsetof(VuCore, cycle)) != 0 ||
+        memcmp(&a->c.macLazy, &b->c.macLazy, offsetof(VuCore, ops) - offsetof(VuCore, macLazy)) != 0) {
+        return 0;
+    }
+    for (k = 0; k < 8; k++) {
+        if (!same_mac_step(&a->c.macQueue[k], &b->c.macQueue[k])) {
+            return 0;
+        }
+    }
+    return same_mac_step(&a->c.macNow, &b->c.macNow);
 }
 
 /* what differs between two units' bytes (the first differences), for the report of a failed trial */

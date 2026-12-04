@@ -1151,6 +1151,8 @@ static void exec_cmd(Raster *r, const Cmd *c) {
 #define RING 8192u /* commands; a power of two */
 #define GL_RING 65536u /* with the GL back end: more than a fight's VBlank, so the front end runs on while the window
                           thread presents */
+#define VTX_RING (1u << 19) /* batched vertices for CMD_PRIM_RUN (power of two) */
+#define VTX_MAX_RUN 768u    /* max vertices in one CMD_PRIM_RUN (256 triangles or 384 sprites) */
 static uint32_t sRingN = RING;
 static int sGl; /* the GL back end (gs_gl.c) on the window thread is the one consumer of the ring */
 
@@ -1158,6 +1160,8 @@ static int sThreads = -1;   /* raster workers; 0 until started */
 static Raster sSync = {0, 1};
 static Raster sWorker[16];
 static Cmd *sRing;
+static Vtx *sVtxRing;
+static uint32_t sVtxHead, sMinVtxTail, sVtxWant;
 /* The ring's counters, each on a cache line of its own: every command moves one of them, and threads sharing a line
    would pass it back and forth at every command (T30 batch 2). */
 typedef struct {
@@ -1166,11 +1170,19 @@ typedef struct {
 } __attribute__((aligned(64))) Counter;
 static Counter sHeadC;     /* commands published by the front end */
 static Counter sTailC[16]; /* per worker: commands finished (the next one to read) */
+static Counter sVtxTailC;  /* GL back end: vertices finished (monotonic sVtxHead value) */
 static Counter sSleepC[2]; /* threads asleep on sWake (workers waiting for commands) / sIdle (for progress) */
 #define sHead sHeadC.v
 #define sTail(k) sTailC[k].v
+#define sVtxTail sVtxTailC.v
 #define sSleepWake sSleepC[0].v
 #define sSleepIdle sSleepC[1].v
+static struct {
+    int active;
+    uint8_t primType, same;
+    uint32_t first, count;
+    Draw d;
+} sPrimRun;
 static uint32_t sMinTail; /* the front end's last look at min_tail(): the workers are at least that far */
 static pthread_mutex_t sLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t sWake = PTHREAD_COND_INITIALIZER, sIdle = PTHREAD_COND_INITIALIZER;
@@ -1284,7 +1296,8 @@ static void threads_start(void) {
         n = 0; /* the traces print from the pixels, in order */
     } else if (Port_WindowGl()) { /* the window thread draws everything (Gs_GlPump): one consumer, no raster threads */
         sRing = calloc(GL_RING, sizeof(Cmd));
-        if (sRing != NULL) {
+        sVtxRing = calloc(VTX_RING, sizeof(Vtx));
+        if (sRing != NULL && sVtxRing != NULL) {
             sRingN = GL_RING;
             sGl = 1;
             sThreads = 1;
@@ -1318,8 +1331,14 @@ static void threads_start(void) {
 
 static int all_done(void *a) { (void)a; return min_tail() == ld(&sHead); }
 
+static void flush_prim_run(void);
+const Vtx *Gs_VtxRing(void) { return sVtxRing; }
+
 /* Waits until the back end has carried out every command (GS memory is then up to date). */
 static void gs_sync(void) {
+    if (sGl && sPrimRun.active) {
+        flush_prim_run();
+    }
     if (sThreads > 0) {
         wake(&sWake);
         wait_until(all_done, NULL, &sIdle);
@@ -1382,7 +1401,8 @@ int Gs_GlPump(int ms) {
     if (sRing != NULL) {
         /* in locals: Gl_Exec is another file's, so statics would be read again after each command */
         const Cmd *ring = sRing;
-        uint32_t at = next, mask = sRingN - 1;
+        uint32_t at = next, mask = sRingN - 1, vtxTail = ld(&sVtxTail);
+        int vtxDirty = 0;
         while (at != head) {
             const Cmd *c = &ring[at & mask];
             if (head - at > 2) { /* the lines of the command after next (published: the front end no longer writes
@@ -1398,14 +1418,23 @@ int Gs_GlPump(int ms) {
                 gGsGlSkip = __atomic_sub_fetch(&sGlShows, 1, __ATOMIC_RELAXED) != 0;
             }
             Gl_Exec(c);
+            if (c->type == CMD_PRIM_RUN) {
+                vtxTail = c->u.run.vtxEnd;
+                vtxDirty = 1;
+            }
             at++;
-            if ((at & 63) == 0) { /* the tail every 64 commands: its cache line is the front end's to read */
+            if ((at & 15) == 0) { /* publish progress to front end */
                 __atomic_store_n(&sTail(0), at, __ATOMIC_RELEASE);
-                if (room_at(at)) {
+                if (vtxDirty) {
+                    __atomic_store_n(&sVtxTail, vtxTail, __ATOMIC_RELEASE);
+                    vtxDirty = 0;
+                }
+                if (room_at(at) || __atomic_load_n(&sVtxWant, __ATOMIC_RELAXED)) {
                     wake(&sIdle);
                 }
             }
-            if (++n >= 4096) {
+            n += c->type == CMD_PRIM_RUN ? (int)c->u.run.count : 1;
+            if (n >= 4096) {
                 break; /* back to the window's events now and then */
             }
             if (at == head) {
@@ -1413,9 +1442,12 @@ int Gs_GlPump(int ms) {
             }
         }
         next = at;
+        if (vtxDirty) {
+            __atomic_store_n(&sVtxTail, vtxTail, __ATOMIC_RELEASE);
+        }
     }
     __atomic_store_n(&sTail(0), next, __ATOMIC_RELEASE);
-    if (next == ld(&sHead) || room_at(next)) {
+    if (next == ld(&sHead) || room_at(next) || __atomic_load_n(&sVtxWant, __ATOMIC_RELAXED)) {
         wake(&sIdle);
     }
     if (n > 0) {
@@ -1461,13 +1493,55 @@ static void ring_put(const Cmd *c) {
     __atomic_store_n(&sHead, sHead + 1, __ATOMIC_RELEASE);
     /* sleeping workers are woken for a batch of commands; at once for one the others will wait for (a worker
        waiting at a barrier is woken by the workers' progress) */
-    if (sGl ? (sHead - ld(&sTail(0)) >= 2048 || c->type == CMD_SHOW) : (c->serial || c->barrier || (sHead & 15) == 0)) {
-        wake(&sWake); /* the GL back end: for a good part of the ring or a picture (it also looks every 4 ms) */
+    if (sGl ? ((sHead & 255u) == 0 || c->type == CMD_SHOW) : (c->serial || c->barrier || (sHead & 15) == 0)) {
+        wake(&sWake); /* the GL back end: wake every 256 commands or on SHOW without reading sTail */
     }
+}
+
+static int vtx_has_room(void *a) {
+    uint32_t need = *(const uint32_t *)a;
+    sMinVtxTail = ld(&sVtxTail);
+    return VTX_RING - (sVtxHead - sMinVtxTail) >= need;
+}
+
+static void vtx_reserve(uint32_t need) {
+    if (VTX_RING - (sVtxHead - sMinVtxTail) < need && !vtx_has_room(&need)) {
+        int64_t t0 = thread_ns();
+        __atomic_store_n(&sVtxWant, 1, __ATOMIC_RELAXED);
+        wake(&sWake);
+        wait_until(vtx_has_room, &need, &sIdle);
+        __atomic_store_n(&sVtxWant, 0, __ATOMIC_RELAXED);
+        sWaitNs += thread_ns() - t0;
+    }
+}
+
+static void flush_prim_run(void) {
+    Cmd *o;
+    if (!sPrimRun.active) {
+        return;
+    }
+    sCmdCount[0]++;
+    o = ring_slot();
+    o->type = CMD_PRIM_RUN;
+    o->serial = 0;
+    o->barrier = 0;
+    o->same = sPrimRun.same;
+    o->u.run.primType = sPrimRun.primType;
+    o->u.run.first = sPrimRun.first;
+    o->u.run.count = sPrimRun.count;
+    o->u.run.vtxEnd = sVtxHead;
+    if (!sPrimRun.same) {
+        o->u.run.d = sPrimRun.d;
+    }
+    sPrimRun.active = 0;
+    ring_put(o);
 }
 
 static void submit(const Cmd *c) {
     Cmd *o;
+    if (sGl && sPrimRun.active) {
+        flush_prim_run();
+    }
     sCmdCount[0]++;
     sCmdCount[1] += c->serial;
     sCmdCount[2] += c->barrier;
@@ -1687,6 +1761,62 @@ static GsField sField; /* the front end's: the field of the last flicker-filter 
 
 /* The next primitive's Draw in sDrawLast: 1 when it is the last one's (no register it reads got a new value, the same
    CLUT load), else made again (0). */
+static uint32_t sClutVramGen = 1;
+static uint32_t sClutLoadSeq;
+static uint32_t sClutNoteSeq;
+static uint32_t sClutCacheUploadGen;
+static uint32_t sClutCacheExpectVer = 1;
+static uint32_t sClutCacheMask;
+static uint64_t sClutSlotKey[32];
+static uint64_t sClutSlotKtc[32];
+static uint32_t sClutSlotGen[32];
+static uint32_t sClutUnionPages[16];
+
+static uint32_t clut_blocks_core(uint64_t t0) {
+    uint32_t cpsm = (uint32_t)((t0 >> 51) & 15), csa = (uint32_t)((t0 >> 56) & 31);
+    int wide = cpsm == 0 || cpsm == 1;
+    if (psm_bits((uint32_t)(t0 >> 20) & 0x3F) == 8) {
+        return wide ? 0xFFFFFFFFu : 0xFFFFu;
+    }
+    return wide ? (1u << (csa & 15)) | (1u << ((csa & 15) + 16)) : 1u << csa;
+}
+
+static void clut_cache_note_draw(const Draw *d) {
+    static uint32_t sChkFbp, sChkFbw, sChkFpsm, sChkZbp, sChkZpsm, sChkZwrite, sChkScx0, sChkScx1, sChkScy0, sChkScy1;
+    static uint32_t sChkSeq;
+    uint32_t w[16], i;
+
+    sClutNoteSeq = sClutLoadSeq;
+    if (sClutCacheMask == 0) {
+        return;
+    }
+    if (sChkSeq == sClutLoadSeq && sChkFbp == d->fbp && sChkFbw == d->fbw && sChkFpsm == d->fpsm &&
+        sChkScx0 == d->scx0 && sChkScx1 == d->scx1 && sChkScy0 == d->scy0 && sChkScy1 == d->scy1 &&
+        sChkZwrite == d->zwrite && (!d->zwrite || (sChkZbp == d->zbp && sChkZpsm == d->zpsm))) {
+        return;
+    }
+    sChkFbp = d->fbp; sChkFbw = d->fbw; sChkFpsm = d->fpsm;
+    sChkScx0 = d->scx0; sChkScx1 = d->scx1; sChkScy0 = d->scy0; sChkScy1 = d->scy1;
+    sChkZwrite = d->zwrite; sChkZbp = d->zbp; sChkZpsm = d->zpsm;
+    sChkSeq = sClutLoadSeq;
+    memset(w, 0, sizeof w);
+    if (d->scx1 >= d->scx0 && d->scy1 >= d->scy0) {
+        Gs_PagesOf(w, d->fbp, d->fbw, d->fpsm, d->scx0, d->scx1, d->scy0, d->scy1);
+        if (d->zwrite) {
+            Gs_PagesOf(w, d->zbp, d->fbw, d->zpsm, d->scx0, d->scx1, d->scy0, d->scy1);
+        }
+    }
+    for (i = 0; i < 16; i++) {
+        if ((w[i] & sClutUnionPages[i]) != 0) {
+            sClutVramGen++;
+            memset(sClutUnionPages, 0, sizeof sClutUnionPages);
+            sClutCacheMask = 0;
+            sChkSeq = 0;
+            return;
+        }
+    }
+}
+
 static int draw_prepare(int ctx) {
     if (!sDrawDirty && sDrawLast.clutVer == sClutVer) {
         return 1;
@@ -1702,30 +1832,73 @@ static void submit_prim(int type, int ctx, const Vtx *a, const Vtx *b, const Vtx
     if (sThreads < 0) {
         threads_start();
     }
-    if (sGl) { /* written into the ring in place: the vertices, and the Draw only when it changed (Cmd.same) */
-        int same = draw_prepare(ctx);
-        Cmd *o;
-        sCmdCount[0]++;
-        o = ring_slot();
-        o->type = (uint8_t)type;
-        o->serial = 0;
-        o->barrier = 0;
-        o->same = (uint8_t)same;
-        o->u.prim.v[0] = *a;
-        if (b != NULL) {
-            o->u.prim.v[1] = *b;
+    if (sGl) {
+        if (type == CMD_TRIANGLE || type == CMD_SPRITE) {
+            int same = draw_prepare(ctx);
+            uint32_t vpp = type == CMD_TRIANGLE ? 3u : 2u;
+            Vtx *dst;
+            if (!same || sClutNoteSeq != sClutLoadSeq) {
+                clut_cache_note_draw(&sDrawLast);
+            }
+            if (sPrimRun.active && (!same || sPrimRun.primType != (uint8_t)type ||
+                                    (sPrimRun.count + 1u) * vpp > VTX_MAX_RUN)) {
+                flush_prim_run();
+            }
+            if (!sPrimRun.active) {
+                uint32_t off = sVtxHead & (VTX_RING - 1u);
+                if (off + VTX_MAX_RUN > VTX_RING) {
+                    vtx_reserve(VTX_RING - off + VTX_MAX_RUN);
+                    sVtxHead += VTX_RING - off;
+                    off = 0;
+                } else {
+                    vtx_reserve(VTX_MAX_RUN);
+                }
+                sPrimRun.active = 1;
+                sPrimRun.primType = (uint8_t)type;
+                sPrimRun.same = (uint8_t)same;
+                sPrimRun.first = off;
+                sPrimRun.count = 0;
+                if (!same) {
+                    sPrimRun.d = sDrawLast;
+                }
+            }
+            dst = &sVtxRing[sPrimRun.first + sPrimRun.count * vpp];
+            dst[0] = *a;
+            dst[1] = *b;
+            if (vpp == 3u) {
+                dst[2] = *c3;
+            } else {
+                Gs_FieldSprite(&sField, &sDrawLast, dst);
+            }
+            sPrimRun.count++;
+            sVtxHead += vpp;
+            return;
         }
-        if (c3 != NULL) {
-            o->u.prim.v[2] = *c3;
+        if (sPrimRun.active) {
+            flush_prim_run();
         }
-        if (!same) {
-            o->u.prim.d = sDrawLast;
+        { /* CMD_POINT / CMD_LINE: single Cmd */
+            int same = draw_prepare(ctx);
+            Cmd *o;
+            if (!same || sClutNoteSeq != sClutLoadSeq) {
+                clut_cache_note_draw(&sDrawLast);
+            }
+            sCmdCount[0]++;
+            o = ring_slot();
+            o->type = (uint8_t)type;
+            o->serial = 0;
+            o->barrier = 0;
+            o->same = (uint8_t)same;
+            o->u.prim.v[0] = *a;
+            if (b != NULL) {
+                o->u.prim.v[1] = *b;
+            }
+            if (!same) {
+                o->u.prim.d = sDrawLast;
+            }
+            ring_put(o);
+            return;
         }
-        if (type == CMD_SPRITE) {
-            Gs_FieldSprite(&sField, &sDrawLast, o->u.prim.v);
-        }
-        ring_put(o);
-        return;
     }
     sDrawDirty = 1; /* (the software back end: sDrawLast is not kept) */
     c.type = (uint8_t)type;
@@ -2114,12 +2287,61 @@ static void prim_update(void) {
 static void clut_load(uint64_t t0) {
     if (clut_wanted(t0)) {
         Cmd c;
+        uint32_t mask = 0, m;
+        uint64_t key = 0, ktc = 0;
+        int track = sGl;
+        if (track) {
+            uint32_t csm = (uint32_t)((t0 >> 55) & 1);
+            if (sClutCacheUploadGen != sUploadGen || sClutCacheExpectVer + 1u != sClutVer) {
+                sClutVramGen++;
+                memset(sClutUnionPages, 0, sizeof sClutUnionPages);
+                sClutCacheMask = 0;
+                sClutCacheUploadGen = sUploadGen;
+            }
+            key = t0 & 0x1FFFFFE003F00000ull;
+            ktc = csm ? (gs.texclut & 0x3FFFFF) : 0;
+            mask = clut_blocks_core(t0);
+            if ((sClutCacheMask & mask) == mask) {
+                int hit = 1;
+                for (m = mask; m != 0; m &= m - 1) {
+                    uint32_t b = (uint32_t)__builtin_ctz(m);
+                    if (sClutSlotGen[b] != sClutVramGen || sClutSlotKey[b] != key || sClutSlotKtc[b] != ktc) {
+                        hit = 0;
+                        break;
+                    }
+                }
+                if (hit) {
+                    sClutVer--;
+                    sClutCacheExpectVer = sClutVer;
+                    return;
+                }
+            }
+        }
         c.type = CMD_CLUT;
         c.serial = 0;
         c.barrier = 0;
         c.u.clut.t0 = t0;
         c.u.clut.texclut = gs.texclut;
-        classify_clut(&c);
+        if (track) {
+            uint32_t cbp = (uint32_t)((t0 >> 37) & 0x3FFF), cpsm = (uint32_t)((t0 >> 51) & 15), csm = (uint32_t)((t0 >> 55) & 1);
+            if (csm) {
+                uint64_t tc = gs.texclut;
+                Gs_PagesOf(sClutUnionPages, cbp, (uint32_t)(tc & 0x3F), cpsm, 0, 0x7FF, (uint32_t)((tc >> 12) & 0x3FF), (uint32_t)((tc >> 12) & 0x3FF));
+            } else {
+                Gs_PagesOf(sClutUnionPages, cbp, 1, cpsm, 0, 15, 0, 15);
+            }
+            for (m = mask; m != 0; m &= m - 1) {
+                uint32_t b = (uint32_t)__builtin_ctz(m);
+                sClutSlotKey[b] = key;
+                sClutSlotKtc[b] = ktc;
+                sClutSlotGen[b] = sClutVramGen;
+            }
+            sClutCacheMask |= mask;
+            sClutLoadSeq++;
+            sClutCacheExpectVer = sClutVer;
+        } else {
+            classify_clut(&c);
+        }
         submit(&c);
     }
 }
@@ -2922,35 +3144,102 @@ void Gs_UploadBits(const Cmd *c, const uint32_t only[16], uint32_t *bits) {
             if (run > end - t) {
                 run = end - t;
             }
+            t += run;
             if (dpsm == 0x13) {
                 const uint16_t *in = sIn8[y & 63];
                 uint32_t base = (dbp + (y >> 6) * 32 * (bw >> 1)) << 8;
-                for (j = 0; j < run; j++, x++) {
-                    uint32_t b = (base + (((x & 0x7FF) >> 7) << 13) + in[x & 127]) & 0x3FFFFF;
-                    UB_SET(b >> 2, 0xFFu << (b & 3) * 8);
+                while (run > 0) {
+                    uint32_t cx = x & 127, chunk = 128 - cx;
+                    if (chunk > run) chunk = run;
+                    uint32_t pg = base + (((x & 0x7FF) >> 7) << 13);
+                    uint32_t p0 = (pg >> 13) & 0x1FF, p1 = (p0 + 1) & 0x1FF;
+                    int o0 = (only[p0 >> 5] >> (p0 & 31)) & 1;
+                    int o1 = (pg & 0x1FFF) == 0 ? o0 : ((only[p1 >> 5] >> (p1 & 31)) & 1);
+                    if (o0 && o1) {
+                        for (j = 0; j < chunk; j++) {
+                            uint32_t b = (pg + in[cx + j]) & 0x3FFFFF;
+                            bits[b >> 2] |= 0xFFu << (b & 3) * 8;
+                        }
+                    } else if (o0 || o1) {
+                        for (j = 0; j < chunk; j++) {
+                            uint32_t b = (pg + in[cx + j]) & 0x3FFFFF;
+                            UB_SET(b >> 2, 0xFFu << (b & 3) * 8);
+                        }
+                    }
+                    x += chunk;
+                    run -= chunk;
                 }
             } else if (dpsm == 0x14) {
                 const uint16_t *in = sIn4[y & 127];
                 uint32_t base = (dbp + (y >> 7) * 32 * (bw >> 1)) << 9;
-                for (j = 0; j < run; j++, x++) {
-                    uint32_t a = (base + (((x & 0x7FF) >> 7) << 14) + in[x & 127]) & 0x7FFFFF;
-                    UB_SET(a >> 3, 0xFu << (a & 7) * 4);
+                while (run > 0) {
+                    uint32_t cx = x & 127, chunk = 128 - cx;
+                    if (chunk > run) chunk = run;
+                    uint32_t pg = base + (((x & 0x7FF) >> 7) << 14);
+                    uint32_t p0 = (pg >> 14) & 0x1FF, p1 = (p0 + 1) & 0x1FF;
+                    int o0 = (only[p0 >> 5] >> (p0 & 31)) & 1;
+                    int o1 = (pg & 0x3FFF) == 0 ? o0 : ((only[p1 >> 5] >> (p1 & 31)) & 1);
+                    if (o0 && o1) {
+                        for (j = 0; j < chunk; j++) {
+                            uint32_t a = (pg + in[cx + j]) & 0x7FFFFF;
+                            bits[a >> 3] |= 0xFu << (a & 7) * 4;
+                        }
+                    } else if (o0 || o1) {
+                        for (j = 0; j < chunk; j++) {
+                            uint32_t a = (pg + in[cx + j]) & 0x7FFFFF;
+                            UB_SET(a >> 3, 0xFu << (a & 7) * 4);
+                        }
+                    }
+                    x += chunk;
+                    run -= chunk;
                 }
             } else if (dpsm == 0x00) {
                 const uint16_t *in = sIn32[y & 31];
                 uint32_t base = (dbp + (y >> 5) * 32 * bw) << 6;
-                for (j = 0; j < run; j++, x++) {
-                    UB_SET((base + (((x & 0x7FF) >> 6) << 11) + in[x & 63]) & 0xFFFFF, 0xFFFFFFFFu);
+                while (run > 0) {
+                    uint32_t cx = x & 63, chunk = 64 - cx;
+                    if (chunk > run) chunk = run;
+                    uint32_t pg = base + (((x & 0x7FF) >> 6) << 11);
+                    uint32_t p0 = (pg >> 11) & 0x1FF, p1 = (p0 + 1) & 0x1FF;
+                    int o0 = (only[p0 >> 5] >> (p0 & 31)) & 1;
+                    int o1 = (pg & 0x7FF) == 0 ? o0 : ((only[p1 >> 5] >> (p1 & 31)) & 1);
+                    if (o0 && o1) {
+                        for (j = 0; j < chunk; j++) {
+                            bits[(pg + in[cx + j]) & 0xFFFFF] = 0xFFFFFFFFu;
+                        }
+                    } else if (o0 || o1) {
+                        for (j = 0; j < chunk; j++) {
+                            UB_SET((pg + in[cx + j]) & 0xFFFFF, 0xFFFFFFFFu);
+                        }
+                    }
+                    x += chunk;
+                    run -= chunk;
                 }
             } else {
                 const uint16_t *in = sIn16[dpsm == 0x0A][y & 63];
                 uint32_t base = (dbp + (y >> 6) * 32 * bw) << 7;
-                for (j = 0; j < run; j++, x++) {
-                    uint32_t h = (base + (((x & 0x7FF) >> 6) << 12) + in[x & 63]) & 0x1FFFFF;
-                    UB_SET(h >> 1, 0xFFFFu << (h & 1) * 16);
+                while (run > 0) {
+                    uint32_t cx = x & 63, chunk = 64 - cx;
+                    if (chunk > run) chunk = run;
+                    uint32_t pg = base + (((x & 0x7FF) >> 6) << 12);
+                    uint32_t p0 = (pg >> 12) & 0x1FF, p1 = (p0 + 1) & 0x1FF;
+                    int o0 = (only[p0 >> 5] >> (p0 & 31)) & 1;
+                    int o1 = (pg & 0xFFF) == 0 ? o0 : ((only[p1 >> 5] >> (p1 & 31)) & 1);
+                    if (o0 && o1) {
+                        for (j = 0; j < chunk; j++) {
+                            uint32_t h = (pg + in[cx + j]) & 0x1FFFFF;
+                            bits[h >> 1] |= 0xFFFFu << (h & 1) * 16;
+                        }
+                    } else if (o0 || o1) {
+                        for (j = 0; j < chunk; j++) {
+                            uint32_t h = (pg + in[cx + j]) & 0x1FFFFF;
+                            UB_SET(h >> 1, 0xFFFFu << (h & 1) * 16);
+                        }
+                    }
+                    x += chunk;
+                    run -= chunk;
                 }
             }
-            t += run;
         }
     } else {
         for (; t < end; t++) {

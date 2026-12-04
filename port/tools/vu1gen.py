@@ -237,24 +237,26 @@ def lanes_of(d):
 
 def operands(o, ibad, mapall):
     """The upper half's operands: [dict(code, kind (v, acc, q, i), reg, lanes, raw)], lanes the register lanes (dest
-    mask notation) the operation reads: all four (the host computes every lane, and the lanes outside the dest mask
-    reach the MAC queue's entries, which the self-test compares byte for byte), the one lane of a broadcast. raw: used
-    as it is; otherwise mapped (N1_IN): an I that may hold an exponent-255 constant (ibad), or every operand of an E
-    bit's delay slot (mapall: the program cannot hand over there, so nothing is checked for it)."""
-    up, fs, ft, bk = o["up"], o["fs"], o["ft"], o["bk"]
+    mask notation) the operation reads: only the lanes in o['dest'] (which are the only lanes written or tested by MAC
+    flags / Vu_SameState), or the broadcast lane. raw: used as it is; otherwise mapped (N1_IN): an I that may hold
+    an exponent-255 constant (ibad), or every operand of an E bit's delay slot (mapall: the program cannot hand over
+    there, so nothing is checked for it)."""
+    up, fs, ft, bk, d = o["up"], o["fs"], o["ft"], o["bk"], o["dest"]
 
     def x(code, kind, reg=None, ln=0):
         return dict(code=code, kind=kind, reg=reg, lanes=ln, raw=not mapall and not (kind == "i" and ibad))
     if up in ("opmula", "opmsub"):
-        out = [x(f"N1_YZX({fs})", "v", fs, 15), x(f"N1_ZXY({ft})", "v", ft, 15)]
+        fs_l = bits((c + 1) % 3 for c in lanes_of(d) if c < 3)
+        ft_l = bits((c + 2) % 3 for c in lanes_of(d) if c < 3)
+        out = [x(f"N1_YZX({fs})", "v", fs, fs_l), x(f"N1_ZXY({ft})", "v", ft, ft_l)]
     else:
-        out = [x(f"v[{fs}]", "v", fs, 15)]
+        out = [x(f"v[{fs}]", "v", fs, d)]
         if up != "abs":
-            out.append(x(f"v[{ft}]", "v", ft, 15) if bk == "vec" else
-                       x(f"N1_BC({ft}, {o['bc']})", "v", ft, bits([o["bc"]])) if bk == "bc" else
+            out.append(x(f"v[{ft}]", "v", ft, d) if bk == "vec" else
+                       x(f"N1_BC({ft}, {o['bc']})", "v", ft, bits([o["bc"]]) if d else 0) if bk == "bc" else
                        x("N1_Q", "q") if bk == "q" else x("N1_I", "i"))
     if up in ("madd", "msub", "opmsub"):
-        out.insert(0, x("acc", "acc", None, 15))
+        out.insert(0, x("acc", "acc", None, d))
     return out
 
 

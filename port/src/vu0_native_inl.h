@@ -683,6 +683,37 @@ static int n0_inputs_bad(const VuCore *u, int prog) {
            (u->qReady != 0 && (u->qPending & 0x7F800000u) == 0x7F800000u);
 }
 
+/* Hoisted batch check for Vu0_Skin: proves all 256 quadwords of VU0 data memory (4 KB) and invariant vf6, vf8..11
+   have no exponent-255 lanes, so per-vertex runs only check the vertex-varying registers and Q. */
+static inline __attribute__((always_inline)) int n0_batch_bad(const uint8_t *data, const uint32_t (*vf)[4]) {
+    V4 b = _mm_setzero_si128();
+    int i;
+
+    for (i = 0; i < 256; i += 4) {
+        b = n0_bad(b, V4_LOAD(data + i * 16), 15);
+        b = n0_bad(b, V4_LOAD(data + (i + 1) * 16), 15);
+        b = n0_bad(b, V4_LOAD(data + (i + 2) * 16), 15);
+        b = n0_bad(b, V4_LOAD(data + (i + 3) * 16), 15);
+    }
+    b = n0_bad(b, V4_LOAD(vf[6]), 15);
+    b = n0_bad(b, V4_LOAD(vf[8]), 15);
+    b = n0_bad(b, V4_LOAD(vf[9]), 15);
+    b = n0_bad(b, V4_LOAD(vf[10]), 15);
+    b = n0_bad(b, V4_LOAD(vf[11]), 15);
+    return n0_any_bad(b);
+}
+
+static inline __attribute__((always_inline)) int n0_vert_bad(const VuCore *u) {
+    V4 b = _mm_setzero_si128();
+
+#define N0_REG(n) b = n0_bad(b, V4_LOAD(u->vf[n]), 15);
+    N0_REG(2) N0_REG(3) N0_REG(4) N0_REG(5) N0_REG(7)
+    N0_REG(24) N0_REG(26) N0_REG(27) N0_REG(28) N0_REG(29)
+#undef N0_REG
+    return n0_any_bad(b) | ((*u->q & 0x7F800000u) == 0x7F800000u) |
+           (u->qReady != 0 && (u->qPending & 0x7F800000u) == 0x7F800000u);
+}
+
 #undef T
 #undef R
 #undef BC

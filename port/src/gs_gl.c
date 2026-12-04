@@ -2475,11 +2475,10 @@ static void key_of(const Draw *d, int rt, int zrt, int kind, int outcome, Key *k
    makes the same fragments and depths) are those of Q, the last primitive that wrote depth wherever it passed its
    depth test (no per-pixel alpha test; ALWAYS, GEQUAL or GREATER), P's scissor lies inside Q's and P's test is GEQUAL
    or GREATER: wherever P passes, the depth is already its own (Q wrote it, or Q failed only on an equal one). */
-static void geo_of(const Draw *d, const Cmd *c, Geo *g) {
-    const Vtx *v = c->u.prim.v;
-    int n = c->type == CMD_TRIANGLE ? 3 : c->type == CMD_POINT ? 1 : 2, i;
+static void geo_of_vtx(const Draw *d, int type, const Vtx *v, Geo *g) {
+    int n = type == CMD_TRIANGLE ? 3 : type == CMD_POINT ? 1 : 2, i;
     memset(g, 0, sizeof *g);
-    g->type = c->type;
+    g->type = type;
     for (i = 0; i < n; i++) {
         g->xyz[i][0] = v[i].x;
         g->xyz[i][1] = v[i].y;
@@ -2491,7 +2490,7 @@ static void geo_of(const Draw *d, const Cmd *c, Geo *g) {
     g->sc[3] = d->scy1;
 }
 
-static void same_depth(const Draw *d, const Cmd *c, Key *k) {
+static void same_depth_vtx(const Draw *d, int type, const Vtx *v, Key *k) {
     Geo g;
     if (k->zrt < 0) {
         return;
@@ -2501,7 +2500,7 @@ static void same_depth(const Draw *d, const Cmd *c, Key *k) {
             uint32_t h;
             uint64_t q;
             int j;
-            geo_of(d, c, &g);
+            geo_of_vtx(d, type, v, &g);
             h = geo_hash(&g);
             for (q = sLastZ.bucket[h & (ZSET - 1)]; q != 0 && sLastZ.n - q < (uint64_t)sLastZ.valid; q = sLastZ.prev[j]) {
                 const Geo *z; /* (newest first: a later pass of the same strip) */
@@ -2528,7 +2527,7 @@ static void same_depth(const Draw *d, const Cmd *c, Key *k) {
         }
         sLastZ.valid += sLastZ.valid < sZSet;
         sLastZ.zrt = k->zrt;
-        geo_of(d, c, &sLastZ.g[j]);
+        geo_of_vtx(d, type, v, &sLastZ.g[j]);
         sLastZ.h[j] = geo_hash(&sLastZ.g[j]);
         sLastZ.prev[j] = sLastZ.bucket[sLastZ.h[j] & (ZSET - 1)];
         sLastZ.bucket[sLastZ.h[j] & (ZSET - 1)] = sLastZ.n;
@@ -2536,6 +2535,8 @@ static void same_depth(const Draw *d, const Cmd *c, Key *k) {
         sLastZ.valid = 0;
     }
 }
+
+static void same_depth(const Draw *d, const Cmd *c, Key *k) { same_depth_vtx(d, c->type, c->u.prim.v, k); }
 
 /* The texels a UV primitive reads along one axis, from its vertices' coordinates cmin..cmax (10.4) as the shader
    samples them: texel c >> 4 (nearest), or (c - 8) >> 4 and the next one (bilinear); an edge the primitive does not
@@ -2585,14 +2586,13 @@ static void haz_keys(const Draw *d, HazKeys *q) {
     q->mask = psm_bytes(d->tpsm);
 }
 
-static int texture_hazard(const Draw *d, const Cmd *c, int snap, int self, const HazKeys *q) {
+static int texture_hazard_vtx(const Draw *d, int type, const Vtx *v, int snap, int self, const HazKeys *q) {
     uint64_t t0 = q->t0, cl = q->cl;
     uint32_t mask = q->mask;
     int i, hit = 0;
 
-    if ((c->type == CMD_SPRITE || c->type == CMD_TRIANGLE) && d->fst) {
-        const Vtx *v = c->u.prim.v;
-        int n = c->type == CMD_SPRITE ? 2 : 3, k, iu0 = 0, iu1 = 0, iv0 = 0, iv1 = 0, linear = d->filter != 0;
+    if ((type == CMD_SPRITE || type == CMD_TRIANGLE) && d->fst) {
+        int n = type == CMD_SPRITE ? 2 : 3, k, iu0 = 0, iu1 = 0, iv0 = 0, iv1 = 0, linear = d->filter != 0;
         int openU = 0;
         uint32_t u0, u1, v0, v1;
         for (k = 1; k < n; k++) {
@@ -2814,11 +2814,10 @@ static int self_may(const Draw *d, int rt) {
 }
 
 /* The texels primitive c may read after the wrap modes, as self_source bounds them: u[0]..u[1], t[0]..t[1]. */
-static void prim_texels(const Draw *d, const Cmd *c, int *u, int *t) {
-    const Vtx *v = c->u.prim.v;
-    int n = c->type == CMD_TRIANGLE ? 3 : 2, known = 0, i;
+static void prim_texels_vtx(const Draw *d, int type, const Vtx *v, int *u, int *t) {
+    int n = type == CMD_TRIANGLE ? 3 : 2, known = 0, i;
     int32_t u0 = 0, u1 = 0, t0 = 0, t1 = 0;
-    if ((c->type == CMD_SPRITE || c->type == CMD_TRIANGLE) && d->fst) {
+    if ((type == CMD_SPRITE || type == CMD_TRIANGLE) && d->fst) {
         u0 = u1 = v[0].u;
         t0 = t1 = v[0].v;
         for (i = 1; i < n; i++) {
@@ -2829,7 +2828,7 @@ static void prim_texels(const Draw *d, const Cmd *c, int *u, int *t) {
         }
         u0--, u1++, t0--, t1++; /* the GPU's interpolation */
         known = 1;
-    } else if (c->type == CMD_TRIANGLE) {
+    } else if (type == CMD_TRIANGLE) {
         int neg = 0;
         known = 1;
         for (i = 0; i < 3 && known; i++) {
@@ -2849,10 +2848,10 @@ static void prim_texels(const Draw *d, const Cmd *c, int *u, int *t) {
 }
 
 /* (only where self_may) */
-static int self_source(const Draw *d, const Cmd *c, int rt) {
+static int self_source_vtx(const Draw *d, int type, const Vtx *v, int rt) {
     const Rt *r = &sRt[rt];
     int u[2], t[2];
-    prim_texels(d, c, u, t);
+    prim_texels_vtx(d, type, v, u, t);
     return u[0] >= 0 && u[1] <= r->w - 1 && t[0] >= 0 && t[1] <= (int)r->rows - 1 ? rt : -1;
 }
 
@@ -3181,7 +3180,7 @@ static uint32_t tc_lookup(const Draw *d, int palRow, const TcKeys *q, int rt) {
    target's buffer (the same base and width: the game reading a finished frame while it draws the next picture, as its
    flicker filter does) and the texels primitive c reads (prim_texels) lie inside that target, an entry of the target's
    rectangle alone serves it: its pages are that target's, decoded again after a resolve of them. 0: GS memory. */
-static uint32_t tc_narrow(const Draw *d, const Cmd *c, int palRow, const TcKeys *q, int rt) {
+static uint32_t tc_narrow_vtx(const Draw *d, int type, const Vtx *v, int palRow, const TcKeys *q, int rt) {
     const Rt *r = NULL;
     TcKeys n;
     int i, u[2], t[2];
@@ -3199,7 +3198,7 @@ static uint32_t tc_narrow(const Draw *d, const Cmd *c, int palRow, const TcKeys 
     if (q->x0 >= x1 || q->y0 >= y1) {
         return 0;
     }
-    prim_texels(d, c, u, t);
+    prim_texels_vtx(d, type, v, u, t);
     if (u[0] < (int)q->x0 || u[1] >= (int)x1 || t[0] < (int)q->y0 || t[1] >= (int)y1) {
         return 0;
     }
@@ -3351,11 +3350,9 @@ static int draw_same(const Draw *a, const Draw *b) {
     return diff == 0;
 }
 
-static void prim(const Cmd *c) {
-    const Draw *d = c->same ? &sSame.d : &c->u.prim.d;
-    const Vtx *v = c->u.prim.v;
-    int kind = c->type == CMD_LINE ? 1 : c->type == CMD_POINT ? 2 : 0, nv = c->type == CMD_TRIANGLE ? 3 : c->type == CMD_POINT ? 1 : 2;
-    int outcome = 0, newState, rt, zrt = -1, palRow = 0, need = c->type == CMD_SPRITE ? 6 : 3, bx0, bx1, by0, by1;
+static void prim_one(int type, int sameFlag, const Draw *d, const Vtx *v) {
+    int kind = type == CMD_LINE ? 1 : type == CMD_POINT ? 2 : 0, nv = type == CMD_TRIANGLE ? 3 : type == CMD_POINT ? 1 : 2;
+    int outcome = 0, newState, rt, zrt = -1, palRow = 0, need = type == CMD_SPRITE ? 6 : 3, bx0, bx1, by0, by1;
     int src = -1, wide = 0, present = 0;
     GLuint repl = 0;
     uint32_t replS[2] = {0, 0}, tc = 0, alo = 0, ahi = 255;
@@ -3363,10 +3360,10 @@ static void prim(const Cmd *c) {
     Vtx ext[2];
 
     sCause = 4;
-    if (c->type == CMD_SPRITE) {
+    if (type == CMD_SPRITE) {
         Gs_FieldSprite(&sField, d, v);
     }
-    if (sSame.valid && sSame.rtGen == sRtGen && (c->same || draw_same(d, &sSame.d))) {
+    if (sSame.valid && sSame.rtGen == sRtGen && (sameFlag || draw_same(d, &sSame.d))) {
         rt = sSame.rt;
         zrt = sSame.zrt;
     } else {
@@ -3386,7 +3383,7 @@ static void prim(const Cmd *c) {
                 overlap = 1; /* (made and dropped again for each such primitive: not kept) */
             }
         }
-        if (!c->same) {
+        if (!sameFlag) {
             sSame.d = *d;
         }
         sSame.valid = !overlap;
@@ -3412,8 +3409,8 @@ static void prim(const Cmd *c) {
             sSame.has |= SAME_TEX;
         }
         src = sSame.snap;
-        self = src < 0 && sSame.selfMay ? self_source(d, c, rt) : -1;
-        if (texture_hazard(d, c, src, self, &sSame.haz)) {
+        self = src < 0 && sSame.selfMay ? self_source_vtx(d, type, v, rt) : -1;
+        if (texture_hazard_vtx(d, type, v, src, self, &sSame.haz)) {
             src = self; /* its snapshot, not a resolve (issue 12) */
             sSelfSnaps++;
         }
@@ -3435,14 +3432,14 @@ static void prim(const Cmd *c) {
         if (sTcOn && src < 0 && repl == 0) {
             tc = tc_lookup(d, palRow, &sSame.tc, rt);
             if (tc == 0 && sTcTarget >= 2) {
-                tc = tc_narrow(d, c, palRow, &sSame.tc, rt);
+                tc = tc_narrow_vtx(d, type, v, palRow, &sSame.tc, rt);
             }
             sTcStat.direct += tc == 0;
         }
     }
     /* The game's flicker filter: its frame (448 lines) copied into the display buffer (224) by UV sprites, two lines
        into one. The display buffer remembers whose snapshot it holds (video.deflicker 0 shows that one instead). */
-    if (src >= 0 && src != rt && c->type == CMD_SPRITE && d->fst) {
+    if (src >= 0 && src != rt && type == CMD_SPRITE && d->fst) {
         int dy = v[1].y - v[0].y, dv = v[1].v - v[0].v;
         dy = dy < 0 ? -dy : dy;
         dv = dv < 0 ? -dv : dv;
@@ -3473,13 +3470,13 @@ static void prim(const Cmd *c) {
        sprite at an edge goes on (untextured: clears, fades; a copy of a widescreen frame: its margins), other sprites
        (the HUD, menus' pictures) stay in the 4:3 middle. */
     if (sRt[rt].m > 0 && d->scx0 == 0 && d->scx1 >= sRt[rt].w - 1) {
-        if (c->type != CMD_SPRITE) {
+        if (type != CMD_SPRITE) {
             wide = 1;
         } else if (!d->tex || (src >= 0 && d->fst && fresh(sRt[src].snapMgen))) {
             wide = extend_sprite(v, ext, sRt[rt].w, sRt[rt].m, d->tex);
         }
     }
-    if (c->type == CMD_SPRITE && (wide || sScale > 1)) {
+    if (type == CMD_SPRITE && (wide || sScale > 1)) {
         if (!wide) {
             ext[0] = v[0];
             ext[1] = v[1];
@@ -3500,7 +3497,7 @@ static void prim(const Cmd *c) {
         }
     }
     if (d->atest || d->blend) {
-        alpha_range(d, v, c->type, palRow, &alo, &ahi);
+        alpha_range(d, v, type, palRow, &alo, &ahi);
     }
     if (d->atest) {
         outcome = alpha_outcome(d->atst, d->aref, alo, ahi);
@@ -3553,7 +3550,7 @@ static void prim(const Cmd *c) {
     if (tc != 0) {
         sTcDrawn->flushes = sFlushes; /* after the last flush: the primitive waits in this window */
     }
-    same_depth(d, c, &k);
+    same_depth_vtx(d, type, v, &k);
     /* The state record, made again only when one of its inputs changed (with a replacement always); the newest one
        already is it when the last primitive with these inputs left it newest (stAt: sNs then), else compared. */
     if ((sSame.has & SAME_ST) && sSame.stRow == palRow && sSame.stOut == (outcome != 0) && sSame.stWide == wide &&
@@ -3606,7 +3603,7 @@ static void prim(const Cmd *c) {
         Batch *b = sNb > 0 ? &sB[sNb - 1] : NULL;
         Shape sh;
         if (k.pass == 2) {
-            sh.tri = c->type == CMD_TRIANGLE;
+            sh.tri = type == CMD_TRIANGLE;
             for (i = 0; i < nv; i++) {
                 sh.x[i] = v[i].x, sh.y[i] = v[i].y;
             }
@@ -3659,7 +3656,7 @@ static void prim(const Cmd *c) {
         GlVtx *o = &sV[sNv];
         uint32_t state = sStBase + sNs - 1;
         int fst = d->fst;
-        switch (c->type) {
+        switch (type) {
         case CMD_TRIANGLE: {
             int i;
             for (i = 0; i < 3; i++) {
@@ -3695,6 +3692,412 @@ static void prim(const Cmd *c) {
     }
     if (present) {
         early_present(rt);
+    }
+}
+
+static void prim(const Cmd *c) {
+    prim_one(c->type, c->same, c->same ? &sSame.d : &c->u.prim.d, c->u.prim.v);
+}
+
+/* Batched run of same-Draw primitives (CMD_PRIM_RUN): hoists target, texture, key and state setup once per run when
+   uniform, falling back to prim_one() per primitive on mixed alpha outcomes or per-primitive texture hazards. */
+static void prim_run_fallback(int ptype, int firstSame, const Draw *d, const Vtx *verts, uint32_t count, uint32_t vpp) {
+    uint32_t p;
+    for (p = 0; p < count; p++) {
+        prim_one(ptype, p == 0 ? firstSame : 1, d, &verts[p * vpp]);
+    }
+}
+
+static void prim_run(const Cmd *c) {
+    uint8_t ptype = c->u.run.primType;
+    uint32_t count = c->u.run.count, vpp = ptype == CMD_TRIANGLE ? 3u : 2u, p;
+    const Vtx *verts = Gs_VtxRing() + c->u.run.first;
+    const Draw *d = c->same ? &sSame.d : &c->u.run.d;
+    int outcome = 0, newState, rt, zrt = -1, palRow = 0, need = ptype == CMD_SPRITE ? 6 : 3;
+    int src = -1, wide = 0, sameAlpha = 1, run_bx0 = 0x7FFFFFFF, run_bx1 = -0x7FFFFFFF, run_by0 = 0x7FFFFFFF, run_by1 = -0x7FFFFFFF;
+    GLuint repl = 0;
+    uint32_t replS[2] = {0, 0}, tc = 0, alo = 0, ahi = 255;
+    Key k;
+
+    if (count <= 1u) {
+        if (count == 1u) {
+            prim_one(ptype, c->same, d, verts);
+        }
+        return;
+    }
+    sCause = 4;
+    if (sSame.valid && sSame.rtGen == sRtGen && (c->same || draw_same(d, &sSame.d))) {
+        rt = sSame.rt;
+        zrt = sSame.zrt;
+    } else {
+        uint32_t rows = (uint32_t)d->scy1 + 1, fpsm = d->fpsm;
+        int zneed = (d->ztest && d->ztst != 1) || d->zwrite, overlap = 0;
+        if (fpsm != 0x00 && fpsm != 0x01 && fpsm != 0x02 && fpsm != 0x0A) {
+            fpsm = 0x00;
+        }
+        rt = rt_get(0, d->fbp, d->fbw, fpsm, rows);
+        if (zneed) {
+            zrt = rt_get(1, d->zbp, d->fbw, d->zpsm, rows);
+            if (!sRt[rt].used || sRt[rt].bp != d->fbp || sRt[rt].depth) {
+                sGlStat.overlapZ++;
+                rt_drop(zrt);
+                zrt = -1;
+                rt = rt_get(0, d->fbp, d->fbw, fpsm, rows);
+                overlap = 1;
+            }
+        }
+        if (!c->same) {
+            sSame.d = *d;
+        }
+        sSame.valid = !overlap;
+        sSame.has = 0;
+        sSame.rtGen = sRtGen;
+        sSame.rt = rt;
+        sSame.zrt = zrt;
+        if (overlap) {
+            prim_run_fallback(ptype, c->same, d, verts, count, vpp);
+            return;
+        }
+    }
+    if (sCopyPend >= 0 && rt != sCopyPend) {
+        int t = sCopyPend;
+        sCopyPend = -1;
+        if (sLowLat && !sEarlyShown) {
+            early_present(t);
+        }
+    }
+    if (ptype == CMD_SPRITE && ((sRt[rt].m > 0 && d->scx0 == 0 && d->scx1 >= sRt[rt].w - 1) || sScale > 1)) {
+        prim_run_fallback(ptype, c->same, d, verts, count, vpp);
+        return;
+    }
+    if (d->tex) {
+        if (!(sSame.has & SAME_TEX)) {
+            sSame.snap = snap_source(d);
+            sSame.selfMay = self_may(d, rt);
+            haz_keys(d, &sSame.haz);
+            tc_keys(d, &sSame.tc);
+            sSame.has |= SAME_TEX;
+        }
+        src = sSame.snap;
+        if (sSame.selfMay || (ptype == CMD_SPRITE && src >= 0 && src != rt && d->fst)) {
+            prim_run_fallback(ptype, c->same, d, verts, count, vpp);
+            return;
+        }
+        if (d->tbits <= 8) {
+            if ((sSame.has & SAME_PAL) && sSame.palSet == sPalKeySet && sPalKey.row >= 0 && sPalKey.ver == sClutHash) {
+                palRow = sPalKey.row;
+            } else {
+                palRow = pal_row(d);
+                sSame.palSet = sPalKeySet;
+                sSame.has |= SAME_PAL;
+            }
+        }
+        if (d->fst) {
+            int32_t umin = verts[0].u, umax = verts[0].u, vmin = verts[0].v, vmax = verts[0].v;
+            uint32_t i, nv = count * vpp, u0, u1, v0, v1;
+            for (i = 1; i < nv; i++) {
+                umin = verts[i].u < umin ? verts[i].u : umin;
+                umax = verts[i].u > umax ? verts[i].u : umax;
+                vmin = verts[i].v < vmin ? verts[i].v : vmin;
+                vmax = verts[i].v > vmax ? verts[i].v : vmax;
+            }
+            uv_span(d->wms, d->tw, d->minu, d->maxu, umin, umax, 0, d->filter != 0, &u0, &u1);
+            uv_span(d->wmt, d->th, d->minv, d->maxv, vmin, vmax, 0, d->filter != 0, &v0, &v1);
+            memset(sTexPages.pages, 0, sizeof sTexPages.pages);
+            Gs_PagesOf(sTexPages.pages, d->tbp, d->tbw, d->tpsm, u0, u1, v0, v1);
+            sTexPages.valid = 0;
+            sCause = 0;
+            if (set_overlaps(dirty_any(), sTexPages.pages)) {
+                prim_run_fallback(ptype, c->same, d, verts, count, vpp);
+                return;
+            }
+        } else if (texture_hazard_vtx(d, ptype, verts, src, -1, &sSame.haz)) {
+            prim_run_fallback(ptype, c->same, d, verts, count, vpp);
+            return;
+        }
+        if (src >= 0) {
+            snap_update(src);
+        }
+        if (sTpSlot != NULL && src < 0) {
+            repl = tp_lookup(d, palRow, &replS[0], &replS[1]);
+        }
+        if (sTcOn && src < 0 && repl == 0) {
+            tc = tc_lookup(d, palRow, &sSame.tc, rt);
+            if (tc == 0 && sTcTarget >= 2) {
+                prim_run_fallback(ptype, c->same, d, verts, count, vpp);
+                return;
+            }
+            sTcStat.direct += tc == 0 ? count : 0;
+        }
+    }
+    sRt[rt].copyOf = 0;
+    if (ptype != CMD_SPRITE && sRt[rt].m > 0 && d->scx0 == 0 && d->scx1 >= sRt[rt].w - 1) {
+        wide = 1;
+    }
+    if (d->atest || d->blend) {
+        uint32_t cl = 255, ch = 0, tl, th;
+        if (ptype == CMD_TRIANGLE && d->gouraud) {
+            uint32_t i, nv = count * 3u;
+            for (i = 0; i < nv; i++) {
+                uint32_t a = verts[i].rgba >> 24;
+                if (a < cl) cl = a;
+                if (a > ch) ch = a;
+            }
+        } else {
+            for (p = 0; p < count; p++) {
+                uint32_t a = verts[p * vpp + 1].rgba >> 24;
+                if (a < cl) cl = a;
+                if (a > ch) ch = a;
+            }
+        }
+        sameAlpha = (cl == ch) || (d->tex && d->tcc && d->tfx != 0 && d->tfx != 2);
+        if (d->gouraud && cl > 0) {
+            cl--;
+        }
+        if (!d->tex || !d->tcc) {
+            alo = cl;
+            ahi = ch;
+        } else {
+            if (d->tbits <= 8) {
+                tl = sPalA[palRow][0];
+                th = sPalA[palRow][1];
+            } else if (d->tbits == 24) {
+                tl = d->aem ? 0 : d->ta0;
+                th = d->ta0;
+            } else if (d->tbits == 16) {
+                tl = d->ta0 < d->ta1 ? d->ta0 : d->ta1;
+                th = d->ta0 > d->ta1 ? d->ta0 : d->ta1;
+                tl = d->aem ? 0 : tl;
+            } else {
+                tl = 0;
+                th = 255;
+            }
+            switch (d->tfx) {
+            case 0: tl = (tl * cl) >> 7; th = (th * ch) >> 7; break;
+            case 2: tl += cl; th += ch; break;
+            default: break;
+            }
+            alo = tl > 255 ? 255 : tl;
+            ahi = th > 255 ? 255 : th;
+        }
+        if (d->atest) {
+            outcome = alpha_outcome(d->atst, d->aref, alo, ahi);
+            if (repl != 0 && d->tcc) {
+                outcome = 0;
+            } else if (outcome == 0 && !sameAlpha) {
+                prim_run_fallback(ptype, c->same, d, verts, count, vpp);
+                return;
+            }
+        }
+    }
+    if ((sSame.has & SAME_KEY) && sSame.kind == 0 && sSame.outcome == outcome) {
+        k = sSame.k;
+        if (sSame.kStatAny) {
+            sGlStat.ad += sSame.kStat[0] * count;
+            sGlStat.pabe += sSame.kStat[1] * count;
+            sGlStat.colclamp += sSame.kStat[2] * count;
+            sGlStat.fbmsk += sSame.kStat[3] * count;
+            sGlStat.date += sSame.kStat[4] * count;
+        }
+    } else {
+        uint32_t s0 = sGlStat.ad, s1 = sGlStat.pabe, s2 = sGlStat.colclamp, s3 = sGlStat.fbmsk, s4 = sGlStat.date;
+        key_of(d, rt, zrt, 0, outcome, &k);
+        sSame.kStat[0] = sGlStat.ad - s0;
+        sSame.kStat[1] = sGlStat.pabe - s1;
+        sSame.kStat[2] = sGlStat.colclamp - s2;
+        sSame.kStat[3] = sGlStat.fbmsk - s3;
+        sSame.kStat[4] = sGlStat.date - s4;
+        sSame.kStatAny = (sSame.kStat[0] | sSame.kStat[1] | sSame.kStat[2] | sSame.kStat[3] | sSame.kStat[4]) != 0;
+        if (sSame.kStatAny) {
+            sGlStat.ad += sSame.kStat[0] * (count - 1u);
+            sGlStat.pabe += sSame.kStat[1] * (count - 1u);
+            sGlStat.colclamp += sSame.kStat[2] * (count - 1u);
+            sGlStat.fbmsk += sSame.kStat[3] * (count - 1u);
+            sGlStat.date += sSame.kStat[4] * (count - 1u);
+        }
+        sSame.k = k;
+        sSame.kind = 0;
+        sSame.outcome = outcome;
+        sSame.has |= SAME_KEY;
+    }
+    k.src = src;
+    k.repl = repl;
+    k.prog = !d->tex || tc != 0 ? PROG_CACHED : src >= 0 ? PROG_SNAP : 0;
+    if (!d->blend) {
+        k.blend = 0;
+        k.prog |= PROG_SINGLE;
+    } else if (k.blend != 4) {
+        int w_hi = dst_weight(d, repl != 0 && d->tcc ? 255 : ahi);
+        if (!(repl != 0 && d->tcc) && !sameAlpha && dst_weight(d, alo) != w_hi) {
+            prim_run_fallback(ptype, c->same, d, verts, count, vpp);
+            return;
+        }
+        if (w_hi != 0) {
+            k.blend |= w_hi << 4;
+            k.prog |= PROG_SINGLE;
+        }
+    }
+    if (k.cmask == 0 && !k.dwrite) {
+        return;
+    }
+    if ((sSame.has & SAME_ST) && sSame.stRow == palRow && sSame.stOut == (outcome != 0) && sSame.stWide == wide &&
+        sSame.stSrc == src && sSame.stTc == tc && repl == 0) {
+        newState = sNs == 0 || sSame.stAt != sNs ? state_new(sSame.st) : 0;
+    } else {
+        uint32_t *st = sSame.st;
+        state_of(d, palRow, st);
+        if (outcome != 0) {
+            st[0] &= ~(1u << 10);
+        }
+        {
+            int m = sRt[rt].m, x0 = wide ? -m : d->scx0, x1 = wide ? sRt[rt].w - 1 + m : d->scx1;
+            st[6] = (uint32_t)(x0 + m) | (uint32_t)(x1 + m) << 16;
+        }
+        if (src >= 0) {
+            st[0] |= 1u << 31;
+            st[9] = (uint32_t)sRt[src].m;
+        } else if (tc != 0) {
+            st[9] = tc;
+        }
+        sSame.has |= SAME_ST;
+        if (repl != 0) {
+            st[10] = replS[0];
+            st[11] = replS[1];
+            sTpStat.replaced += count;
+            sSame.has &= ~SAME_ST;
+        }
+        sSame.stRow = palRow;
+        sSame.stOut = outcome != 0;
+        sSame.stWide = wide;
+        sSame.stSrc = src;
+        sSame.stTc = tc;
+        newState = state_new(st);
+    }
+    {
+        int fst = d->fst, mgenHit = 0;
+        int32_t wlim = sRt[rt].w * 16;
+        for (p = 0; p < count; p++) {
+            const Vtx *v = &verts[p * vpp];
+            int bx0, bx1, by0, by1;
+            Key kp;
+            if (sNv + (uint32_t)need > MAX_VERTS || sNs >= MAX_STATES || sNb >= MAX_BATCHES) {
+                flush(FL_FULL);
+                newState = state_new(sSame.st);
+            }
+            if (tc != 0) {
+                sTcDrawn->flushes = sFlushes;
+            }
+            kp = k;
+            if (kp.zrt >= 0) {
+                same_depth_vtx(d, ptype, v, &kp);
+            }
+            bx0 = v[0].x >> 4, bx1 = (v[0].x + 15) >> 4, by0 = v[0].y >> 4, by1 = (v[0].y + 15) >> 4;
+            {
+                uint32_t i;
+                for (i = 1; i < vpp; i++) {
+                    int x0 = v[i].x >> 4, x1 = (v[i].x + 15) >> 4, y0 = v[i].y >> 4, y1 = (v[i].y + 15) >> 4;
+                    if (x0 < bx0) bx0 = x0;
+                    if (x1 > bx1) bx1 = x1;
+                    if (y0 < by0) by0 = y0;
+                    if (y1 > by1) by1 = y1;
+                }
+            }
+            if (bx0 < run_bx0) run_bx0 = bx0;
+            if (bx1 > run_bx1) run_bx1 = bx1;
+            if (by0 < run_by0) run_by0 = by0;
+            if (by1 > run_by1) run_by1 = by1;
+            if (wide && !mgenHit) {
+                uint32_t i;
+                for (i = 0; i < vpp; i++) {
+                    if (v[i].x < 0 || v[i].x > wlim) {
+                        sRt[rt].mgen = sFrame;
+                        mgenHit = 1;
+                        break;
+                    }
+                }
+            }
+            {
+                Batch *b = sNb > 0 ? &sB[sNb - 1] : NULL;
+                if (kp.pass != 2 && b != NULL && key_eq(&kp, &b->k)) {
+                    b->count += (uint32_t)need;
+                } else {
+                    int i, apart = 0;
+                    Shape sh;
+                    if (kp.pass == 2) {
+                        sh.tri = ptype == CMD_TRIANGLE;
+                        for (i = 0; i < (int)vpp; i++) {
+                            sh.x[i] = v[i].x, sh.y[i] = v[i].y;
+                        }
+                        sh.bx0 = bx0 - 1, sh.bx1 = bx1 + 1, sh.by0 = by0 - 1, sh.by1 = by1 + 1;
+                        if (b != NULL && b->disjoint && sShapes < MAX_SHAPES && key_eq(&kp, &b->k)) {
+                            for (apart = 1, i = 0; i < sShapes && apart; i++) {
+                                apart = shapes_apart(&sh, &sShape[i]);
+                            }
+                        }
+                    }
+                    if (b == NULL || !key_eq(&kp, &b->k) || (kp.pass == 2 && newState && !apart)) {
+                        sSplitBy[b == NULL ? 0 : key_diff(&kp, &b->k)]++;
+                        b = &sB[sNb++];
+                        b->k = kp;
+                        b->first = sNv;
+                        b->count = 0;
+                        b->disjoint = 1;
+                        sShapes = 0;
+                        apart = 1;
+                    }
+                    if (kp.pass == 2) {
+                        b->disjoint &= apart;
+                        if (b->disjoint) {
+                            sShape[sShapes++] = sh;
+                        }
+                    }
+                    b->count += (uint32_t)need;
+                }
+            }
+            if (newState) {
+                memcpy(sS[sNs++], sSame.st, sizeof sSame.st);
+                newState = 0;
+            }
+            sSame.stAt = sNs;
+            {
+                GlVtx *o = &sV[sNv];
+                uint32_t state = sStBase + sNs - 1;
+                if (ptype == CMD_TRIANGLE) {
+                    vtx_set(&o[0], v[0].x, v[0].y, v[0].z, v[0].rgba, fst ? (uint32_t)v[0].u : v[0].s,
+                            fst ? (uint32_t)v[0].v : v[0].t, fst ? 0 : v[0].q, v[0].f, state);
+                    vtx_set(&o[1], v[1].x, v[1].y, v[1].z, v[1].rgba, fst ? (uint32_t)v[1].u : v[1].s,
+                            fst ? (uint32_t)v[1].v : v[1].t, fst ? 0 : v[1].q, v[1].f, state);
+                    vtx_set(&o[2], v[2].x, v[2].y, v[2].z, v[2].rgba, fst ? (uint32_t)v[2].u : v[2].s,
+                            fst ? (uint32_t)v[2].v : v[2].t, fst ? 0 : v[2].q, v[2].f, state);
+                    sNv += 3;
+                } else {
+                    const Vtx *a = &v[0], *b = &v[1];
+                    uint32_t sa = fst ? (uint32_t)a->u : a->s, ta = fst ? (uint32_t)a->v : a->t;
+                    uint32_t sb = fst ? (uint32_t)b->u : b->s, tb = fst ? (uint32_t)b->v : b->t, q = fst ? 0 : b->q;
+                    vtx_set(&o[0], a->x, a->y, b->z, b->rgba, sa, ta, q, b->f, state);
+                    vtx_set(&o[1], b->x, a->y, b->z, b->rgba, sb, ta, q, b->f, state);
+                    vtx_set(&o[2], a->x, b->y, b->z, b->rgba, sa, tb, q, b->f, state);
+                    o[3] = o[1];
+                    o[4] = o[2];
+                    vtx_set(&o[5], b->x, b->y, b->z, b->rgba, sb, tb, q, b->f, state);
+                    sNv += 6;
+                }
+            }
+        }
+    }
+    {
+        int m = sRt[rt].m, sx0 = wide ? -m : d->scx0, sx1 = wide ? sRt[rt].w - 1 + m : d->scx1;
+        int x0 = run_bx0 - 1 < sx0 ? sx0 : run_bx0 - 1;
+        int x1 = run_bx1 + 1 > sx1 ? sx1 : run_bx1 + 1;
+        int y0 = run_by0 < d->scy0 ? d->scy0 : run_by0;
+        int y1 = run_by1 > d->scy1 ? d->scy1 : run_by1;
+        y1 = y1 >= (int)sRt[rt].rows ? (int)sRt[rt].rows - 1 : y1;
+        if (y0 <= y1) {
+            mark(rt, x0, x1, y0, y1);
+            if (zrt >= 0 && d->zwrite) {
+                mark(zrt, x0, x1, y0, y1);
+            }
+        }
     }
 }
 
@@ -4675,6 +5078,10 @@ static void __attribute__((noinline)) exec_other(const Cmd *c) {
 }
 
 void Gl_Exec(const Cmd *c) {
+    if (c->type == CMD_PRIM_RUN) {
+        prim_run(c);
+        return;
+    }
     if (c->type <= CMD_SPRITE) {
         prim(c);
         return;

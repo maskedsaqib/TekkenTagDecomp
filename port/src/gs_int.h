@@ -42,7 +42,7 @@ typedef struct Draw {
     int lcm, lodl, mmagLinear, mminLinear;
 } Draw;
 
-enum { CMD_POINT, CMD_LINE, CMD_TRIANGLE, CMD_SPRITE, CMD_UPLOAD, CMD_COPY, CMD_CLUT, CMD_SHOW, CMD_BARRIER, CMD_STATE };
+enum { CMD_POINT, CMD_LINE, CMD_TRIANGLE, CMD_SPRITE, CMD_PRIM_RUN, CMD_UPLOAD, CMD_COPY, CMD_CLUT, CMD_SHOW, CMD_BARRIER, CMD_STATE };
 
 /* The display registers at a VBlank (the picture the dump and the window show), and the field the game's flicker
    filter last made a display buffer for (GsField below): fieldOdd 1 when that copy took the frame's odd lines. */
@@ -60,6 +60,7 @@ typedef struct Cmd {
     uint8_t same;
     union {
         struct { Vtx v[3]; Draw d; } prim; /* (vertices first: a primitive with `same` reads only the first lines) */
+        struct { uint8_t primType; uint32_t first, count, vtxEnd; Draw d; } run; /* CMD_PRIM_RUN: contiguous slice in Gs_VtxRing() */
         struct { uint64_t bitbltbuf; uint32_t tx, ty, tw, th, tpos, bytes; uint8_t *data; } upload;
         struct { uint64_t bitbltbuf, trxpos; uint32_t tx, ty, tw, th; } copy;
         struct { uint64_t t0, texclut; } clut;
@@ -110,6 +111,7 @@ const char *Gs_DumpDir(void);
 /* The GL back end's consumer (the window thread): carries out the commands queued so far, waiting up to `ms`
    milliseconds for the first one; returns how many it ran. */
 int Gs_GlPump(int ms);
+const Vtx *Gs_VtxRing(void);
 extern uint16_t gGsFrameAtVb[256]; /* the game's frame count at each VBlank (by its number & 255; window runs only) */
 extern int gGsGlSkip; /* while a window picture runs: a newer one is queued (the GL back end draws it, shows only the newer) */
 

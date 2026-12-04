@@ -132,10 +132,9 @@ class Vu1SelfTest(unittest.TestCase):
         none); without the disc the part is skipped and says so."""
         r = run_ttt(timeout=300, TTT_SELFTEST="vu1")
         self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
-        if disc() is None:
-            self.assertIn("ttt: vu1 native: self-test skipped: no game data", r.stdout)
+        if "ttt: vu1 native: self-test skipped: no game data" in r.stdout:
             self.assertIn("ttt: vu1 self-test OK", r.stdout)
-            self.skipTest("no disc data (TTT_DISC or iso/TEKKEN.BIN): the programs in C were not checked")
+            self.skipTest("no game data (TTT_DISC, iso/TEKKEN.BIN, or build/port/ttt.dat): the programs in C were not checked")
         self.assertNotIn("self-test skipped", r.stdout)
         m = re.search(r"ttt: vu1 native: (\d+) programs \((\d+) entries\) recognised; (\d+) random runs, (\d+) handed "
                       r"over to the interpreter, (\d+) on it \(vf0 / vi0\), (\d+) differ", r.stdout)

@@ -608,24 +608,30 @@ void Port_HwPoll(void) {
     if (Port_Headless()) {
         to = sCycles + TICK_CYCLES;
     } else {
-        uint64_t now = rt_scale(host_ns()) - sHostStart, next = vblank_cycle(sVBlanks + 1);
-        to = ns_to_cycles(now);
-        if (to > vblank_cycle(sVBlanks + 2)) {
-            /* more than a VBlank behind (the host stalled): the lost time is dropped, at most one VBlank per poll.
-               A burst of VBlanks in one poll would run the game's VBlank handler again before the DMA it waits for
-               could finish (polls inside a handler return at once). */
-            uint64_t keep = cycles_to_ns(next);
-            sHostStart += now - keep;
-            to = next;
-        }
-        /* More than 1 ms to the next VBlank and the game waiting: give the CPU back. Not at the polls inside a frame's
-           work: hundreds of them a frame, each sleeping 0.2 ms, made the character select and the fight one game frame
-           in five VBlanks (T38 b0). */
-        if (rt_waiting() && next > to && next - to > BUSCLK / 1000ull) {
-            PlatOs_SleepNs(200000u);
-        }
-        if (to < sCycles) {
+        static uint32_t sRtPollStride;
+        int waiting = rt_waiting();
+        if (!waiting && (++sRtPollStride & 15u) != 0) {
             to = sCycles;
+        } else {
+            uint64_t now = rt_scale(host_ns()) - sHostStart, next = vblank_cycle(sVBlanks + 1);
+            to = ns_to_cycles(now);
+            if (to > vblank_cycle(sVBlanks + 2)) {
+                /* more than a VBlank behind (the host stalled): the lost time is dropped, at most one VBlank per poll.
+                   A burst of VBlanks in one poll would run the game's VBlank handler again before the DMA it waits for
+                   could finish (polls inside a handler return at once). */
+                uint64_t keep = cycles_to_ns(next);
+                sHostStart += now - keep;
+                to = next;
+            }
+            /* More than 1 ms to the next VBlank and the game waiting: give the CPU back. Not at the polls inside a
+               frame's work: hundreds of them a frame, each sleeping 0.2 ms, made the character select and the fight one
+               game frame in five VBlanks (T38 b0). */
+            if (waiting && next > to && next - to > BUSCLK / 1000ull) {
+                PlatOs_SleepNs(200000u);
+            }
+            if (to < sCycles) {
+                to = sCycles;
+            }
         }
     }
     REG(0x1000F520u) = REG(0x1000F590u); /* D_ENABLER follows D_ENABLEW */

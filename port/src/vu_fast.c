@@ -606,6 +606,7 @@ static int n0_has_daz(void) {
 }
 
 uint32_t gVu0NativeExact; /* runs on the interpreter because an operand of exponent 255 could reach the arithmetic */
+static int sVu0BatchClean; /* set across a Vu0_Skin batch when VU0 data memory + invariant regs have no exp-255 */
 
 /* The float mode of the C programs (V4_MXCSR, and DAZ where the CPU has it). LDMXCSR waits for the instructions before
    it (about a third of a program's time when done twice per vertex), so the skinning loop sets the mode once around
@@ -633,6 +634,7 @@ uint32_t *Vu0_Skin(uint32_t (*vf)[4], uint16_t *vi, uint32_t **dst, uint32_t *sr
     uint32_t *out = *dst;
     uint32_t *p = src;
 
+    sVu0BatchClean = n >= 4 && !n0_batch_bad((const uint8_t *)0x11004000u, (const uint32_t (*)[4])vf);
     do {
         uint32_t t0 = p[4], t1 = p[5], t2 = p[6], t3 = p[7];
         uint32_t *next = p + 16;
@@ -668,6 +670,7 @@ uint32_t *Vu0_Skin(uint32_t (*vf)[4], uint16_t *vi, uint32_t **dst, uint32_t *sr
         V4_STORE(out - 8, V4_LOAD(vf[20]));
         V4_STORE(out - 4, V4_LOAD(vf[22]));
     } while (--n != 0);
+    sVu0BatchClean = 0;
     Vu0_NativeLeave(mode);
     *dst = out;
     return p;
@@ -690,7 +693,9 @@ __attribute__((noinline, force_align_arg_pointer)) int Vu0_RunNative(VuCore *u, 
         !n0_daz || start > N0_LASTSTART || n0_macq_late(u, start)) {
         return run_fast(u, slot, 0);
     }
-    if (__builtin_expect(n0_inputs_bad(u, prog), 0)) {
+    if (__builtin_expect((sVu0BatchClean && u->data == (const uint8_t *)0x11004000u && u->dataMask == 0xFF)
+                             ? n0_vert_bad(u)
+                             : n0_inputs_bad(u, prog), 0)) {
         gVu0NativeExact++;
         return run_fast(u, slot, 0);
     }
