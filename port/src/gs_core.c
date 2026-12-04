@@ -2601,7 +2601,7 @@ void Gs_Gif(int path, const uint8_t *p, uint32_t qwc) {
                     uint32_t r3 = (uint32_t)(regs & 0xFFFu);
                     int type = (int)(gs.prim & 7);
                     if ((type == 3 || type == 4) && (r3 == 0x512u || r3 == 0x412u || r3 == 0x513u || r3 == 0x413u)) {
-                        gif_packed_vtx_run(&p, &qwc, &loops, (r3 & 0xFu) == 3u, (r3 >> 8) == 5u, ctx_of(), type);
+                        gif_packed_vtx_run(&p, &qwc, &loops, (r3 & 0xFu) == 3u, (r3 >> 8) == 4u, ctx_of(), type);
                         sPath[path].loops = loops;
                         if (qwc == 0 || loops == 0) {
                             continue;
