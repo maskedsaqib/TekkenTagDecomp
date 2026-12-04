@@ -1,0 +1,38 @@
+ttt: gl: 4.6 (Core Profile) Mesa 26.3.1-arch3.5, Mesa Intel(R) Graphics (ADL GT2)
+ttt: window: SDL 3.4.22, OpenGL renderer (TTT_RENDERER=gl)
+ttt: window: v-sync adaptive
+ttt: headless: 2800 vblanks, 2750 frames
+ttt: modes: 0@1 2@174 1@178 3@183 4@203 5@205 4@562
+ttt: last mode 4 sub 8
+ttt: state: seed 0x20 spin 0x5a434c41 hash 0x07098aa49f4d11b3 cycles 6888161280
+ttt: data: USA release (verified)
+ttt: unlocks: counter 0, clear bits 0x0000000000000000, gallery 0, bowl 0, theater 0, 20 selectable characters; cheat off (raised at 0 VBlanks)
+ttt: gs: 58462478 GIF tags, 298835103 register writes, 96573893 primitives, 0 pixels, 136879112 image qwords, 0 local copies, 0 readbacks (not modelled)
+ttt: vu1: 16 MPG, 3513202 program runs, 5703573507 instructions, 3352145 kicks, 0 not implemented
+ttt: vu1: 3513202 program runs in C (on), 0 on the interpreter, 175 handed over part way
+ttt: vu0: 42779872 program runs, 42779872 in C (on), 2637744572 instructions
+ttt: gl: 1820295 draw calls in 1078641 batches, 13 targets made, 13 loads, 35567 resolves, 20834 pushes, 0 read back, 2177 CLUT passes, 2800 pictures; approximated: 0 DATE, 0 C=Ad, 0 FBMSK bytes, 0 COLCLAMP 0, 0 PABE, 0 depth over frame
+ttt: gl: resolves by texture 27910 clut 2177 upload 1 show 5473 target 6; read back by texture 0 clut 0 upload 0 show 0 target 0; uploads without read back 87691 (11658 bit pushes)
+ttt: gl: texture cache: on, targets' pages 1, 224539 decodes (2577169779 texels; in targets' pages 0, 0 texels), 9654149 hits, 129949 read from GS memory (pages a target draws, or too large), 55 atlas resets; checked 0 batches, 0 differing pixels
+ttt: gl: CLUT rows: 525744 found by their CLUT entries; checked by their colours 0, another row 0
+ttt: gl: snapshots: 7078 copies, 1071677440 target pixels copied; checked whole 0, differing 0; at 1x 0 primitives sampled the target they draw into
+ttt: gl: video 1x, margin 0, flicker filter off, low latency on; 816 presents (36 early, 36 VBlanks shown already); frame to present: at VBlanks 734, mean 81.4 ms, max 458.3 ms; early 36, mean 27.1 ms, max 48.8 ms
+ttt: gl: pacing of presents from VBlank 1000: 603 intervals, mean 50.61 p50 50.13 p95 55.21 p99 55.91 max 58.15 ms, 601 over 1.5 VBlanks
+ttt: gl: pacing of VBlank pictures queued from VBlank 1000: 1800 intervals, mean 16.93 p50 13.21 p95 28.13 p99 29.79 max 52.06 ms, 297 over 1.5 VBlanks
+ttt: gl: pacing: 1801 VBlank pictures, 0 without a new game frame, 1198 not shown (a newer one queued), swap mean 19.57 ms, max 24.74 ms
+ttt: gl: batches started: after a flush 52843, target 7075, depth target 0, snapshot 0, kind 0, blend 1739666, depth test 2178, depth write 302097, program 294, colour mask 1, alpha pass 52630, failing masks 0, replacement 0, two-pass overlap 470804; 1548947 merged (TTT_GS_MERGE on)
+ttt: gl: between batches: 200032 program changes, 260031 blend changes
+ttt: gl: texture uploads: 144396 through the pixel buffer ring, 0 from memory (TTT_GL_PBO on)
+ttt: gl: window thread per VBlank picture from VBlank 1000: CPU 10.33 ms; flushes 2.14, resolves 0.08, uploads 0.65, copies 0.00, CLUT loads 0.88, pictures 6.85 ms (swap 6.55); primitives and the rest 0.00 ms; waiting for commands 0.01 ms
+ttt: gl: 52843 flushes: full 0, resolve 30089, target 5, CLUT rows 151, snapshot 4366, texture pack 0, atlas reset 47, texture re-decoded 0, upload 15669, copy 0, display 2516, state 0; from VBlank 1000: 2.14 ms in flushes per VBlank picture (0.87 uploading)
+ttt: gl: GPU time per VBlank picture from VBlank 1000: 1798 measured, 0 dropped, mean 16.95 ms, max 29.93 ms, 605 over 16.7 ms
+ttt: gl: GPU time per VBlank picture by kind from VBlank 1000: 1798 pictures, 806732 spans (0 dropped, an empty one 0.000 ms), 13.90 ms measured; draw calls 10.55 ms 75.9% 277 spans, GS memory uploads 0.75 ms 5.4% 6 spans, CLUT rows 0.37 ms 2.6% 44 spans, CLUT on the GPU 0.01 ms 0.1% 0 spans, resolves 0.86 ms 6.2% 12 spans, target loads 0.00 ms 0.0% 0 spans, snapshots 0.13 ms 0.9% 2 spans, texture decodes 0.90 ms 6.5% 99 spans, read backs 0.00 ms 0.0% 0 spans, pictures 0.22 ms 1.6% 1 spans, window 0.07 ms 0.5% 0 spans
+ttt: gl: GPU time per VBlank picture of draw calls by class from VBlank 1000 (ms, share of the draw calls, GL primitives, GS pixels covered): blending: opaque 2.32 ms 21.9% 19910 prims 4613847 px, blended 6.12 ms 58.0% 20805 prims 31507767 px, two-output blended 2.11 ms 19.9% 3771 prims 7362962 px; depth: off 1.48 ms 14.0% 2061 prims 439892 px, test 1.22 ms 11.6% 2082 prims 15309415 px, test and write 7.84 ms 74.2% 40343 prims 27735268 px; texture: none 0.26 ms 2.5% 986 prims 444293 px, texture cache 7.03 ms 66.5% 35368 prims 40826035 px, CLUT from GS memory 0.17 ms 1.6% 110 prims 52926 px, colour from GS memory 0.00 ms 0.0% 0 prims 0 px, snapshot 3.07 ms 29.1% 8020 prims 2161321 px, replacement 0.00 ms 0.0% 0 prims 0 px, mixed 0.00 ms 0.0% 0 prims 0 px; alpha test: no test 4.01 ms 38.0% 18601 prims 30151841 px, discard 0.10 ms 1.0% 74 prims 17443 px, two passes 6.43 ms 60.9% 25810 prims 13315292 px; top: blended/test and write/texture cache/two passes 2.69 ms 25.5%, blended/test and write/snapshot/two passes 1.73 ms 16.4%, opaque/test and write/texture cache/two passes 1.61 ms 15.3%, two-output blended/off/snapshot/no test 1.34 ms 12.7%, blended/test/texture cache/no test 1.17 ms 11.1%
+ttt: window: OpenGL, 817 pictures shown
+ttt: window: title "Tekken Tag Tournament"
+ttt: time: vblanks 1000-2800 in 30586 ms
+ttt: time: CPU over those VBlanks: game thread 17710 ms, GS thread 23165 ms, GIF thread 0 ms, window thread 18619 ms
+ttt: input: 2 pads, 632 vblanks with a button down (played)
+ttt: placeholders hit (1): movie (skipped)
+ttt: peek 005F5C20: 00080004
+ttt: peek 005F5CB4: 00020000

@@ -2416,7 +2416,136 @@ void Gs_RegWrite(uint32_t addr, uint64_t d) {
 
 /* ------------------------------------------------------------------------------------------------ GIF */
 
+static __attribute__((noinline)) Vtx *gif_tri_chunk(int ctx, int *same_p, uint32_t *room_p) {
+    int same = *same_p;
+    if (same < 0) {
+        same = draw_prepare(ctx);
+        if (!same || sClutNoteSeq != sClutLoadSeq) {
+            clut_cache_note_draw(&sDrawLast);
+        }
+    }
+    if (sPrimRun.active && (!same || sPrimRun.primType != CMD_TRIANGLE || (sPrimRun.count + 1u) * 3u > VTX_MAX_RUN)) {
+        flush_prim_run();
+    }
+    if (!sPrimRun.active) {
+        uint32_t off = sVtxHead & (VTX_RING - 1u);
+        if (off + VTX_MAX_RUN > VTX_RING) {
+            vtx_reserve(VTX_RING - off + VTX_MAX_RUN);
+            sVtxHead += VTX_RING - off;
+            off = 0;
+        } else {
+            vtx_reserve(VTX_MAX_RUN);
+        }
+        sPrimRun.active = 1;
+        sPrimRun.primType = CMD_TRIANGLE;
+        sPrimRun.same = (uint8_t)same;
+        sPrimRun.first = off;
+        sPrimRun.count = 0;
+        if (!same) {
+            sPrimRun.d = sDrawLast;
+        }
+    }
+    *same_p = 1;
+    *room_p = VTX_MAX_RUN / 3u - sPrimRun.count;
+    return &sVtxRing[sPrimRun.first + sPrimRun.count * 3u];
+}
+
 /* `qwc` quadwords of GIF data on one path; a packet may continue in the next call. */
+static inline __attribute__((always_inline)) void gif_packed_vtx_run(
+    const uint8_t **pp, uint32_t *qp, uint32_t *lp, int is_uv, int has_fog, int ctx, int type) {
+    const uint8_t *p = *pp;
+    uint32_t qwc = *qp, loops = *lp, n = qwc / 3u;
+    uint64_t xyo = gs.xyoffset[ctx], uv = gs.uv, st = gs.st;
+    uint32_t xo = (uint32_t)(xyo & 0xFFFFu), yo = (uint32_t)((xyo >> 32) & 0xFFFFu);
+    uint32_t uv_lo = (uint32_t)(uv & 0x3FFFu), uv_hi = (uint32_t)((uv >> 16) & 0x3FFFu);
+    uint32_t q = gs.q, fog = gs.fog, rgba = (uint32_t)gs.rgbaq, prims = 0, room = 0, pushed = 0;
+    int vc = gs.vcount, same = -1;
+    Vtx *dst = NULL;
+    uint32_t i;
+
+    if (loops < n) {
+        n = loops;
+    }
+    for (i = 0; i < n; i++, p += 48) {
+        uint64_t lo0, hi0, lo1, hi1, lo2, hi2, w[5];
+        uint32_t x, y, z, f;
+        int kick;
+        Vtx *v;
+        memcpy(&lo0, p, 8);
+        memcpy(&hi0, p + 8, 8);
+        memcpy(&lo1, p + 16, 8);
+        memcpy(&hi1, p + 24, 8);
+        memcpy(&lo2, p + 32, 8);
+        memcpy(&hi2, p + 40, 8);
+        if (is_uv) {
+            uv_lo = (uint32_t)(lo0 & 0x3FFFu);
+            uv_hi = (uint32_t)((lo0 >> 32) & 0x3FFFu);
+        } else {
+            st = lo0;
+            q = (uint32_t)hi0;
+        }
+        rgba = (uint32_t)((lo1 & 0xFFu) | ((lo1 >> 32) & 0xFFu) << 8 | (hi1 & 0xFFu) << 16 |
+                          ((hi1 >> 32) & 0xFFu) << 24);
+        x = (uint32_t)(lo2 & 0xFFFFu) - xo;
+        y = (uint32_t)((lo2 >> 32) & 0xFFFFu) - yo;
+        z = has_fog ? (uint32_t)((hi2 >> 4) & 0xFFFFFFu) : (uint32_t)hi2;
+        f = has_fog ? (uint32_t)((hi2 >> 36) & 0xFFu) : fog;
+        kick = !((hi2 >> 47) & 1u);
+        w[0] = x | (uint64_t)y << 32;
+        w[1] = z | (st << 32);
+        w[2] = (st >> 32) | (uint64_t)q << 32;
+        w[3] = uv_lo | (uint64_t)uv_hi << 32;
+        w[4] = rgba | (uint64_t)f << 32;
+        if (vc < 3) {
+            v = &gs.vtx[vc++];
+        } else {
+            gs.vtx[0] = gs.vtx[1];
+            gs.vtx[1] = gs.vtx[2];
+            v = &gs.vtx[2];
+        }
+        memcpy(v, w, sizeof w);
+        if (vc == 3) {
+            if (kick) {
+                prims++;
+                if (__builtin_expect(room == 0, 0)) {
+                    if (pushed != 0) {
+                        sPrimRun.count += pushed;
+                        sVtxHead += pushed * 3u;
+                        pushed = 0;
+                    }
+                    dst = gif_tri_chunk(ctx, &same, &room);
+                }
+                dst[0] = gs.vtx[0];
+                dst[1] = gs.vtx[1];
+                dst[2] = gs.vtx[2];
+                dst += 3;
+                pushed++;
+                room--;
+            }
+            if (type == 3) {
+                vc = 0;
+            }
+        }
+    }
+    if (pushed != 0) {
+        sPrimRun.count += pushed;
+        sVtxHead += pushed * 3u;
+    }
+    gs.vcount = vc;
+    if (is_uv) {
+        gs.uv = uv_lo | ((uint64_t)uv_hi << 16);
+    } else {
+        gs.st = st;
+        gs.q = q;
+    }
+    gs.rgbaq = (uint64_t)rgba | ((uint64_t)q << 32);
+    sStat.prims += prims;
+    sStat.regs += is_uv ? n * 2u : n;
+    *pp = p;
+    *qp = qwc - n * 3u;
+    *lp = loops - n;
+}
+
 void Gs_Gif(int path, const uint8_t *p, uint32_t qwc) {
     uint64_t q[2];
     tables_init();
@@ -2455,6 +2584,31 @@ void Gs_Gif(int path, const uint8_t *p, uint32_t qwc) {
                            the registers do touches sPath) */
             uint64_t regs = sPath[path].hi;
             uint32_t reg = sPath[path].reg, loops = sPath[path].loops;
+            if (reg == 0 && loops != 0) {
+                if (nreg == 1 && (regs & 0xFu) == 0xE) {
+                    uint32_t n = qwc < loops ? qwc : loops, i;
+                    for (i = 0; i < n; i++, p += 16) {
+                        uint64_t lo, hi;
+                        memcpy(&lo, p, 8);
+                        memcpy(&hi, p + 8, 8);
+                        reg_write((uint32_t)(hi & 0xFFu), lo);
+                    }
+                    qwc -= n;
+                    sPath[path].loops = loops - n;
+                    continue;
+                }
+                if (nreg == 3 && qwc >= 3 && sGl && sTracePrimVb == 0) {
+                    uint32_t r3 = (uint32_t)(regs & 0xFFFu);
+                    int type = (int)(gs.prim & 7);
+                    if ((type == 3 || type == 4) && (r3 == 0x512u || r3 == 0x412u || r3 == 0x513u || r3 == 0x413u)) {
+                        gif_packed_vtx_run(&p, &qwc, &loops, (r3 & 0xFu) == 3u, (r3 >> 8) == 5u, ctx_of(), type);
+                        sPath[path].loops = loops;
+                        if (qwc == 0 || loops == 0) {
+                            continue;
+                        }
+                    }
+                }
+            }
             while (qwc != 0 && loops != 0) {
                 uint32_t r = (uint32_t)(regs >> (4 * reg)) & 15;
                 uint64_t lo, hi;
@@ -2464,10 +2618,15 @@ void Gs_Gif(int path, const uint8_t *p, uint32_t qwc) {
                 switch (r) {
                 case 0x0: reg_write(0, lo & 0x7FF); break;
                 case 0x1: /* RGBAQ: Q from the last ST */
-                    reg_write(1, (lo & 0xFF) | ((lo >> 32) & 0xFF) << 8 | (hi & 0xFF) << 16 | ((hi >> 32) & 0xFF) << 24 | (uint64_t)gs.q << 32);
+                    sStat.regs++;
+                    gs.rgbaq = (lo & 0xFF) | ((lo >> 32) & 0xFF) << 8 | (hi & 0xFF) << 16 | ((hi >> 32) & 0xFF) << 24 |
+                               (uint64_t)gs.q << 32;
                     break;
                 case 0x2: gs.st = lo; gs.q = (uint32_t)hi; break;
-                case 0x3: reg_write(3, (lo & 0x3FFF) | ((lo >> 32) & 0x3FFF) << 16); break;
+                case 0x3:
+                    sStat.regs++;
+                    gs.uv = (lo & 0x3FFF) | ((lo >> 32) & 0x3FFF) << 16;
+                    break;
                 case 0x4: vertex(lo & 0xFFFF, (lo >> 32) & 0xFFFF, (uint32_t)((hi >> 4) & 0xFFFFFF), (uint32_t)((hi >> 36) & 0xFF), !((hi >> 47) & 1)); break;
                 case 0x5: vertex(lo & 0xFFFF, (lo >> 32) & 0xFFFF, (uint32_t)hi, gs.fog, !((hi >> 47) & 1)); break;
                 case 0xA: gs.fog = (uint32_t)((hi >> 36) & 0xFF); break;

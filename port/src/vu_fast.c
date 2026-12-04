@@ -582,7 +582,15 @@ int Vu_Run(VuCore *u, uint32_t start) {
 
 /* clipw.xyz a, b.w at step `cycle`: run_fast's K_CLIP, the keys on four lanes (the C programs of VU0 and VU1) */
 static inline __attribute__((always_inline)) void n1_clip(VuCore *u, V4 a, V4 b, uint32_t cycle) {
-    V4 k = v4_key(a), w = _mm_shuffle_epi32(v4_key(_mm_and_si128(b, V4_SET1(0x7FFFFFFF))), 0xFF);
+#ifdef __SSE4_1__
+    uint32_t bw = sf_in((uint32_t)_mm_extract_epi32(b, 3)) & 0x7FFFFFFFu;
+#else
+    uint32_t bw = sf_in((uint32_t)_mm_cvtsi128_si32(_mm_shuffle_epi32(b, 0xFF))) & 0x7FFFFFFFu;
+#endif
+    if (SF_EXP(bw) == 0) {
+        bw = 0;
+    }
+    V4 k = v4_key(a), w = V4_SET1((int)bw);
     V4 gt = _mm_cmpgt_epi32(k, w), lt = _mm_cmpgt_epi32(_mm_sub_epi32(_mm_setzero_si128(), w), k);
     /* x > w, x < -w, y > w, y < -w (bits 0-3), then z's pair (bits 4-5) */
     uint32_t fl = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_unpacklo_epi32(gt, lt))) |
@@ -774,10 +782,11 @@ uint32_t gVu1NativeVf0;   /* runs on the interpreter because vf0 / vi0 were out 
 #define N1_V32(X)                                                                                                      \
     X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15) X(16) X(17) X(18) X(19)      \
     X(20) X(21) X(22) X(23) X(24) X(25) X(26) X(27) X(28) X(29) X(30) X(31)
-#define N1_IN1(k) v[k] = V4_LOAD(u->vf[k]);
-#define N1_OUT1(k) V4_STORE(u->vf[k], v[k]);
+#define N1_IN1(k) if ((n1_inm_ >> (k)) & 1u) v[k] = V4_LOAD(u->vf[k]);
+#define N1_OUT1(k) if ((n1_outm_ >> (k)) & 1u) V4_STORE(u->vf[k], v[k]);
 #define N1_CSR (V4_MXCSR | N0_DAZ) /* the programs' float mode: V4_MXCSR with denormals-are-zero */
-#define N1_ENTER                                                                                                       \
+#define N1_ENTER_M(inm)                                                                                                \
+    const uint32_t n1_inm_ = (inm);                                                                                    \
     V4 v[32], acc = V4_LOAD(u->acc), r = _mm_setzero_si128();                                                          \
     V4 m0 = r, m1 = r, m2 = r, m3 = r, m4 = r, m5 = r, m6 = r, m7 = r; /* the MAC entries kept aside (N1_MP) */       \
     uint16_t vi[16];                                                                                                   \
@@ -788,18 +797,25 @@ uint32_t gVu1NativeVf0;   /* runs on the interpreter because vf0 / vi0 were out 
     memcpy(vi, u->vi, sizeof vi);                                                                                      \
     (void)t, (void)r, (void)npc, (void)m0, (void)m1, (void)m2, (void)m3, (void)m4, (void)m5, (void)m6, (void)m7;      \
     _mm_setcsr(N1_CSR)
-#define N1_OUT                                                                                                         \
-    N1_V32(N1_OUT1)                                                                                                    \
-    V4_STORE(u->acc, acc);                                                                                             \
-    memcpy(u->vi, vi, sizeof vi)
-#define N1_END                                                                                                         \
+#define N1_OUT_M(outm)                                                                                                 \
+    do {                                                                                                               \
+        const uint32_t n1_outm_ = (outm);                                                                              \
+        N1_V32(N1_OUT1)                                                                                                \
+        V4_STORE(u->acc, acc);                                                                                         \
+        memcpy(u->vi, vi, sizeof vi);                                                                                  \
+    } while (0)
+#define N1_END_M(outm)                                                                                                 \
     end:                                                                                                               \
-    N1_OUT;                                                                                                            \
+    N1_OUT_M(outm);                                                                                                    \
     return n1_end(u, csr, cycle, c0, mt, mc)
-#define N1_BAILOUT                                                                                                     \
+#define N1_BAILOUT_M(outm)                                                                                             \
     bail:                                                                                                              \
-    N1_OUT;                                                                                                            \
+    N1_OUT_M(outm);                                                                                                    \
     return n1_bail(u, csr, cycle, c0, mt, mc, npc)
+#define N1_ENTER N1_ENTER_M(0xFFFFFFFFu)
+#define N1_OUT N1_OUT_M(0xFFFFFFFFu)
+#define N1_END N1_END_M(0xFFFFFFFFu)
+#define N1_BAILOUT N1_BAILOUT_M(0xFFFFFFFFu)
 /* hand over to the interpreter at instruction p (no branch or end on its way there) */
 #define N1_BAIL(p)                                                                                                     \
     do {                                                                                                               \
@@ -829,7 +845,15 @@ uint32_t gVu1NativeVf0;   /* runs on the interpreter because vf0 / vi0 were out 
 #define N1_SUB(a, b) N1_ADD(a, _mm_xor_si128(b, V4_SET1(0x80000000u))) /* (the mapping keeps the sign) */
 /* the dest-mask lanes (x = bit 3) of a, the others of b; the mask a constant */
 #define N1_MASK(d) _mm_set_epi32(-((d) & 1), -(((d) >> 1) & 1), -(((d) >> 2) & 1), -(((d) >> 3) & 1))
+#ifdef __SSE4_1__
+#define N1_BLEND_IMM(d) ((((d) >> 3) & 1) | ((((d) >> 2) & 1) << 1) | ((((d) >> 1) & 1) << 2) | (((d) & 1) << 3))
+#define N1_SEL(d, a, b)                                                                                                \
+    ((d) == 15 ? (a)                                                                                                   \
+               : (d) == 0 ? (b)                                                                                        \
+                          : _mm_castps_si128(_mm_blend_ps(_mm_castsi128_ps(b), _mm_castsi128_ps(a), N1_BLEND_IMM(d))))
+#else
 #define N1_SEL(d, a, b) ((d) == 15 ? (a) : v4_sel(N1_MASK(d), a, b))
+#endif
 /* the MAC flags' entry of result r kept aside in m<k>; N1_MS: entry i of the stretch (in m<k>, queued `back` steps
    before this one) written where the pushes one by one would have left it; N1_MF: mt / mc moved on past n pushes */
 #define N1_MP(k) (m##k = r)
@@ -850,7 +874,11 @@ uint32_t gVu1NativeVf0;   /* runs on the interpreter because vf0 / vi0 were out 
 #define N1_BADL(x, m)                                                                                                  \
     ((m) == 15 ? _mm_cmpeq_epi32(_mm_and_si128(x, N1_EXP), N1_EXP)                                                     \
                : _mm_and_si128(_mm_cmpeq_epi32(_mm_and_si128(x, N1_EXP), N1_EXP), N1_MASK(m)))
+#ifdef __SSE4_1__
+#define N1_ANY(x) (!_mm_testz_si128((x), (x)))
+#else
 #define N1_ANY(x) (_mm_movemask_epi8(x) != 0)
+#endif
 #define N1_CHECK(x) __builtin_expect(N1_ANY(x), 0)
 #define N1_XBAD(w) (((w) & 0x7F800000u) == 0x7F800000u)
 #define N1_QBAD (N1_XBAD(*u->q) | (u->qReady != 0 && N1_XBAD(u->qPending))) /* Q now or on its way */

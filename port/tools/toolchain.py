@@ -57,7 +57,7 @@ HOT_CFLAGS = ["-O3"]
 # libvu0's helpers (plat_vu0.c) call; it holds no C float arithmetic and no float parameter (clang with -msse2 would
 # compute those on the host's SSE unit and pass them in its registers: tests/test_port_float.py checks the file).
 SIMD_FILES = ("vu_fast.c", "vu_fasttest.c", "softfloat_ps2.c", "vu0_pc.c")
-SIMD_CFLAGS = ["-msse2"]
+SIMD_CFLAGS = ["-msse4.1"]
 
 # newlib's float maths library (the PS2's own libm, third_party/newlib_libm): built like the port's code, in software
 # float on the EE model, with its shim header in front.

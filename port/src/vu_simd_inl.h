@@ -8,6 +8,9 @@
 #ifndef PORT_VU_SIMD_INL_H
 #define PORT_VU_SIMD_INL_H
 #include <emmintrin.h>
+#ifdef __SSE4_1__
+#include <smmintrin.h>
+#endif
 #include <stdint.h>
 #include "softfloat_ps2_inl.h"
 
@@ -18,7 +21,11 @@ typedef __m128i V4;
 #define V4_STORE(p, v) _mm_storeu_si128((__m128i *)(void *)(p), (v))
 
 static inline __attribute__((always_inline)) V4 v4_sel(V4 m, V4 a, V4 b) { /* m ? a : b, per lane */
+#ifdef __SSE4_1__
+    return _mm_blendv_epi8(b, a, m);
+#else
     return _mm_or_si128(_mm_and_si128(m, a), _mm_andnot_si128(m, b));
+#endif
 }
 
 /* sf_in: exponent 255 is the largest number (sign | FLT_MAX). e: the exponent fields of the result. */
@@ -43,8 +50,15 @@ static inline __attribute__((always_inline)) V4 v4_in(V4 a, V4 *e) {
 #define V4_MXCSR 0xFF80u /* all exceptions masked, round toward zero (0x6000), flush to zero (0x8000) */
 
 static inline __attribute__((always_inline)) V4 v4_op_in(V4 a) {
+#ifdef __SSE4_1__
+    V4 sign = _mm_and_si128(a, V4_SET1(0x80000000u));
+    V4 abs = _mm_and_si128(a, V4_SET1(0x7FFFFFFF));
+    V4 nz = _mm_cmpgt_epi32(abs, V4_SET1(0x007FFFFF));
+    return _mm_or_si128(sign, _mm_and_si128(nz, _mm_min_epi32(abs, V4_SET1(0x7F7FFFFF))));
+#else
     V4 e, r = v4_in(a, &e);
     return _mm_andnot_si128(_mm_andnot_si128(V4_SET1(0x80000000u), _mm_cmpeq_epi32(e, _mm_setzero_si128())), r);
+#endif
 }
 
 /* sf_vmul on four lanes. */
@@ -93,11 +107,12 @@ static inline __attribute__((always_inline)) V4 v4_itof(V4 v, uint32_t frac) {
 
 /* vftoiN (ftoi): a * 2^frac cut toward zero, saturating; exponent 0 gives 0. */
 static inline __attribute__((always_inline)) V4 v4_ftoi(V4 a, uint32_t frac) {
-    V4 ex = _mm_srli_epi32(_mm_slli_epi32(a, 1), 24);
-    V4 sat = _mm_cmpgt_epi32(_mm_add_epi32(ex, V4_SET1(frac)), V4_SET1(157)); /* exponent - 127 + frac >= 31 */
+    V4 abs = _mm_and_si128(a, V4_SET1(0x7FFFFFFF));
+    V4 nz = _mm_cmpgt_epi32(abs, V4_SET1(0x007FFFFF));
+    V4 sat = _mm_cmpgt_epi32(abs, V4_SET1((int)(((158u - frac) << 23) - 1u))); /* exponent - 127 + frac >= 31 */
     V4 r = _mm_cvttps_epi32(_mm_castsi128_ps(_mm_add_epi32(a, V4_SET1(frac << 23))));
     r = v4_sel(sat, _mm_xor_si128(_mm_srai_epi32(a, 31), V4_SET1(0x7FFFFFFF)), r);
-    return _mm_andnot_si128(_mm_cmpeq_epi32(ex, _mm_setzero_si128()), r);
+    return _mm_and_si128(nz, r);
 }
 
 static inline __attribute__((always_inline)) V4 v4_sub(V4 a, V4 b) {
@@ -106,14 +121,26 @@ static inline __attribute__((always_inline)) V4 v4_sub(V4 a, V4 b) {
 
 /* sf_key: exponent 0 is 0, exponent 255 the largest, negative numbers below. */
 static inline __attribute__((always_inline)) V4 v4_key(V4 a) {
-    V4 e, m = _mm_and_si128(v4_in(a, &e), V4_SET1(0x7FFFFFFF)), neg = _mm_srai_epi32(a, 31);
-    m = _mm_andnot_si128(_mm_cmpeq_epi32(e, _mm_setzero_si128()), m);
+    V4 abs = _mm_and_si128(a, V4_SET1(0x7FFFFFFF));
+    V4 nz = _mm_cmpgt_epi32(abs, V4_SET1(0x007FFFFF));
+#ifdef __SSE4_1__
+    V4 m = _mm_and_si128(nz, _mm_min_epi32(abs, V4_SET1(0x7F7FFFFF)));
+#else
+    V4 big = _mm_cmpgt_epi32(abs, V4_SET1(0x7F7FFFFF));
+    V4 m = _mm_and_si128(nz, v4_sel(big, V4_SET1(0x7F7FFFFF), abs));
+#endif
+    V4 neg = _mm_srai_epi32(a, 31);
     return _mm_sub_epi32(_mm_xor_si128(m, neg), neg);
 }
 
 /* vmax / vmin: key(a) >= key(b) ? a : b, key(a) <= key(b) ? a : b. */
 static inline __attribute__((always_inline)) V4 v4_max(V4 a, V4 b) {
     return v4_sel(_mm_cmpgt_epi32(v4_key(b), v4_key(a)), b, a);
+}
+static inline __attribute__((always_inline)) V4 v4_max0(V4 a, V4 b) { /* b is +0.0f: keeps -0/denorms as a */
+    V4 neg_nz = _mm_and_si128(_mm_srai_epi32(a, 31),
+                              _mm_cmpgt_epi32(_mm_and_si128(a, V4_SET1(0x7FFFFFFF)), V4_SET1(0x007FFFFF)));
+    return v4_sel(neg_nz, b, a);
 }
 static inline __attribute__((always_inline)) V4 v4_min(V4 a, V4 b) {
     return v4_sel(_mm_cmpgt_epi32(v4_key(a), v4_key(b)), b, a);

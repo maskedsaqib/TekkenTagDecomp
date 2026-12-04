@@ -311,7 +311,10 @@ def upper(o, ibad, mapall, mac):
         s = f"r = {s};{mac.push(o['dest'])}"
     elif up in ("max", "min"):
         a, b = operands(o, ibad, mapall)
-        s = f"r = v4_{up}({a['code']}, {b['code']});"
+        if up == "max" and o["bk"] == "bc" and o["ft"] == 0 and o["bc"] < 3:
+            s = f"r = v4_max0({a['code']}, {b['code']});"
+        else:
+            s = f"r = v4_{up}({a['code']}, {b['code']});"
     elif up == "abs":
         s = f"r = _mm_and_si128(v[{fs}], V4_SET1(0x7FFFFFFF));"
     elif up in ("itof", "ftoi"):
@@ -693,8 +696,42 @@ def translate(name, start, words):
         body.append((p, pre, lines))
     if mac.pend:
         raise AssertionError(f"{name}: falls off its last instruction")
+    used_v, written_v = set(), set()
+    for p in order:
+        for o, _ in body_of(p):
+            up, lw, fs, ft, it, is_, ld, tgt = o["up"], o["lw"], o["fs"], o["ft"], o["it"], o["is_"], o["ld"], o["tgt"]
+            if up != "nop" and up != "unknown":
+                used_v.add(fs)
+                if up in FMAC or up in ("max", "min", "clip"):
+                    if o["bk"] in ("vec", "bc") or up in ("opmula", "opmsub", "clip"):
+                        used_v.add(ft)
+                if tgt is not None and tgt != "acc":
+                    r = o[tgt]
+                    used_v.add(r)
+                    if r:
+                        written_v.add(r)
+            if lw in ("lq", "lqi", "lqd", "mfir", "mfp", "move", "mr32"):
+                if lw in ("move", "mr32") and lanes(ld):
+                    used_v.add(is_)
+                if it and (lw not in ("move", "mr32") or lanes(ld)):
+                    used_v.add(it)
+                    written_v.add(it)
+            elif lw in ("sq", "sqi", "sqd"):
+                used_v.add(is_)
+            elif lw in ("div", "rsqrt"):
+                used_v.update((is_, it))
+            elif lw == "sqrt":
+                used_v.add(it)
+            elif lw in ("mtir", "esadd", "ersadd", "eleng", "erleng", "eatanxy", "eatanxz", "esum", "esqrt",
+                        "ersqrt", "ercpr", "eatan"):
+                used_v.add(is_)
+    for p in entries:
+        used_v |= {r for r, m in enumerate(need[p][0]) if m}
+    in_mask = sum(1 << r for r in used_v)
+    out_mask = sum(1 << r for r in written_v if r != 0)
     out = [f"/* {name}.vsm: slots 0x{start:03X}-0x{end - 1:03X} */",
-           f"static __attribute__((noinline)) int n1_{name}(VuCore *u, int entry, uint32_t cap) {{", "    N1_ENTER;",
+           f"static __attribute__((noinline)) int n1_{name}(VuCore *u, int entry, uint32_t cap) {{",
+           f"    N1_ENTER_M(0x{in_mask:08X}u);",
            "    switch (entry) {"]
     for k, p in enumerate(entries):
         n = need[p]
@@ -717,7 +754,7 @@ def translate(name, start, words):
             out.append(f"L_{p:03X}:")
         out.append(f"    /* {p:03X} */ {lines[0]}")
         out += [f"              {ln}" for ln in lines[1:]]
-    out += ["    N1_END;"] + (["    N1_BAILOUT;"] if bails else []) + ["}", ""]
+    out += [f"    N1_END_M(0x{out_mask:08X}u);"] + ([f"    N1_BAILOUT_M(0x{out_mask:08X}u);"] if bails else []) + ["}", ""]
     return "\n".join(out), entries
 
 
